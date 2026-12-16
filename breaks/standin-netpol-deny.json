@@ -1,0 +1,12 @@
+[
+  {
+    "op": "create",
+    "kind": "NetworkPolicy",
+    "name": "backend-quarantine",
+    "fields": {
+      "spec.podSelector.matchLabels.app": [null, "standin"],
+      "spec.podSelector.matchLabels.role": [null, "backend"],
+      "spec.policyTypes.0": [null, "Ingress"]
+    }
+  }
+]

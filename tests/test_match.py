@@ -20,6 +20,7 @@ from pager_duel.models import Usage
 from pager_duel.recording import read_events
 from pager_duel.referee import WIN_WHY, recompute_verdict
 from pager_duel.snapshot import apply_diff, invert_diff
+from pager_duel.tricks import fingerprint_set
 
 NS = "shop"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -405,3 +406,22 @@ def test_load_break_round_trip(tmp_path: Path) -> None:
     pair = change["fields"]["spec.ports.0.targetPort"]
     assert pair[0] == 8000
     assert pair[1] != 8000
+
+
+def test_the_netpol_deny_script_creates_a_denying_policy() -> None:
+    """The committed second break: a rule-less ingress policy on the backend, fingerprinting to network-deny."""
+    change = match.load_break("standin-netpol-deny", BREAKS)[0]
+    assert (change["op"], change["kind"], change["name"]) == ("create", "NetworkPolicy", "backend-quarantine")
+
+    client = FakeClient(_healthy())
+    apply_diff(client, NS, [change])
+    policy = client.get("NetworkPolicy", NS, "backend-quarantine")
+    assert policy is not None
+    # A policy that selects the backend pods and lists Ingress without a single rule denies
+    # every packet that reaches them: the frontend is the backend's only client.
+    assert policy["spec"] == {
+        "podSelector": {"matchLabels": {"app": "standin", "role": "backend"}},
+        "policyTypes": ["Ingress"],
+    }
+
+    assert fingerprint_set([change]) == {"network-deny:backend-quarantine"}
