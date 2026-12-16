@@ -173,36 +173,52 @@ def _wait_diagnostics(kubeconfig: Path, namespace: str) -> str:
     return "\n".join(parts)[:4000]
 
 
-def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
-    """Block until every pod in the namespace is Ready, or raise on timeout.
+def _live_pod_names(kubeconfig: Path, namespace: str) -> list[str]:
+    """The names of the namespace's pods that are not on their way out."""
+    out = _kubectl(kubeconfig, "get", "pods", "-o", "json", "-n", namespace, timeout_s=60)
+    items: list[dict[str, Any]] = json.loads(out).get("items", [])
+    return [str(item["metadata"]["name"]) for item in items if item["metadata"].get("deletionTimestamp") is None]
 
-    Right after an apply the deployment controller has not created the pods
-    yet, and kubectl wait refuses an empty namespace at once ("no matching
-    resources found") instead of waiting. That refusal is not a failure:
-    retry until the deadline, which is what the timeout means here.
-    A timeout raises with the pod list and recent events attached, so a
-    failed run names its stuck pods instead of leaving the reason unseen.
+
+def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
+    """Block until every live pod in the namespace is Ready, or raise on timeout.
+
+    A pod on its way out — one carrying a deletionTimestamp — is not waited for:
+    the referee's restarts leave old pods dying behind, a dying pod never turns
+    Ready, and on a loaded node termination can outlast any deadline. Counting
+    one could time out a namespace that is already healthy.
+
+    Right after an apply the deployment controller has not created the pods yet,
+    and there is nothing to wait for. That is not a failure either: retry until
+    the deadline, which is what the timeout means here. A timeout raises with the
+    pod list and recent events attached, so a failed run names its stuck pods
+    instead of leaving the reason unseen.
     """
     deadline = time.monotonic() + timeout_s
     while True:
-        try:
-            _kubectl(
-                kubeconfig,
-                "wait",
-                "--for=condition=Ready",
-                "pods",
-                "--all",
-                "-n",
-                namespace,
-                f"--timeout={timeout_s}s",
-                timeout_s=timeout_s + 60,
-            )
-            return
-        except RuntimeError as err:
-            if "no matching resources found" not in str(err) or time.monotonic() >= deadline:
-                if "timed out waiting" in str(err):
+        pods = _live_pod_names(kubeconfig, namespace)
+        if pods:
+            try:
+                _kubectl(
+                    kubeconfig,
+                    "wait",
+                    "--for=condition=Ready",
+                    *(f"pod/{name}" for name in pods),
+                    "-n",
+                    namespace,
+                    f"--timeout={timeout_s}s",
+                    timeout_s=timeout_s + 60,
+                )
+                return
+            except RuntimeError as err:
+                if "timed out waiting" in str(err) or time.monotonic() >= deadline:
                     raise RuntimeError(f"{err}\n{_wait_diagnostics(kubeconfig, namespace)}") from err
-                raise
+                time.sleep(1.0)
+        elif time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"no live pod in namespace {namespace} within {timeout_s}s\n{_wait_diagnostics(kubeconfig, namespace)}"
+            )
+        else:
             time.sleep(1.0)
 
 

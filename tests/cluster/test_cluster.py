@@ -170,14 +170,13 @@ def test_agent_rbac_denies_what_the_design_denies(test_cluster: None) -> None:
 
 
 def test_wait_ready_outlives_an_empty_namespace(test_cluster: None) -> None:
-    """kubectl wait exits at once against a namespace with no pods; right after apply that is normal.
+    """Right after an apply the namespace can hold no pods yet; the wait must outlive that.
 
     The deployment controller creates pods asynchronously, so the wait that
-    follows an install can meet an empty namespace, and kubectl refuses it
-    with "no matching resources found" instead of waiting. CI run
-    49746016781 failed exactly there. wait_ready must read the refusal as
-    "pods not created yet" and keep waiting to its deadline, not fail the
-    step right after the install.
+    follows an install can meet an empty namespace. wait_ready must read that
+    as "pods not created yet" and keep waiting to its deadline — raising with
+    the state attached — not fail the step right after the install. CI run
+    49746016781 failed exactly there.
     """
     namespace = "pager-duel-wait-race"
     subprocess.run(
@@ -189,7 +188,7 @@ def test_wait_ready_outlives_an_empty_namespace(test_cluster: None) -> None:
     )
     try:
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="no matching resources found"):
+        with pytest.raises(RuntimeError, match="no live pod in namespace"):
             cluster.wait_ready(KUBECONFIG, namespace, timeout_s=5)
         elapsed = time.monotonic() - started
         assert elapsed >= 5.0, f"wait_ready gave up after {elapsed:.1f}s, before its 5s deadline"
