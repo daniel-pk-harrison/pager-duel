@@ -90,3 +90,44 @@ def test_fingerprint_set_is_order_independent() -> None:
     deny = change("NetworkPolicy", "create", {"spec.podSelector": (None, {}), "spec.policyTypes": (None, ["Ingress"])})
 
     assert fingerprint_set([memory, deny]) == fingerprint_set([deny, memory])
+
+
+def test_port_scoped_deny_is_network_deny_not_misrouted_port() -> None:
+    # A NetworkPolicy's ports name what is denied, not where traffic is routed.
+    port_deny = change(
+        "NetworkPolicy",
+        "create",
+        {
+            "spec.podSelector": (None, {"app": "cart"}),
+            "spec.policyTypes": (None, ["Ingress"]),
+            "spec.ingress.0.ports.0.port": (None, 8080),
+        },
+    )
+
+    assert fingerprint(port_deny) == "network-deny"
+
+
+def test_rule_appended_to_an_existing_policy_is_network_deny() -> None:
+    # net_diff emits a whole-rule leaf for a rule appended to an existing list.
+    appended = change("NetworkPolicy", "update", {"spec.ingress.1": (None, {"ports": [{"port": 443}]})})
+
+    assert fingerprint(appended) == "network-deny"
+
+
+def test_a_port_scoped_deny_is_not_a_repeat_of_a_misrouted_port() -> None:
+    port_deny = change(
+        "NetworkPolicy",
+        "create",
+        {"spec.policyTypes": (None, ["Ingress"]), "spec.ingress.0.ports.0.port": (None, 8080)},
+    )
+    misroute = change("Service", "update", {"spec.ports.0.targetPort": (8000, 9090)})
+
+    assert not is_repeat(fingerprint_set([port_deny]), [fingerprint_set([misroute])])
+
+
+def test_a_millicore_raise_is_not_a_cut_and_a_millicore_cut_is() -> None:
+    raised = change("Deployment", "update", {CPU_PATH: ("200m", "1")})
+    cut = change("Deployment", "update", {CPU_PATH: ("1", "200m")})
+
+    assert fingerprint(raised) == f"other:Deployment:{CPU_PATH}"
+    assert fingerprint(cut) == "memory-limit-cut"

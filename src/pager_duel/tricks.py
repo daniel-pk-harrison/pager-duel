@@ -13,12 +13,13 @@ path's shape — suffixes and segments — and on the (old, new) pair's values.
 Detection per class, from the design's table:
 
 - `misrouted-port`: a port-shaped value (a whole 2–5 digit number, or one an
-  address string embeds) changed to a different port, on any kind. A Service
-  targetPort and a client's address env var are one trick, so the rule looks
-  at the values, not the field names; `replicas` and `image` are carved out
-  for their own classes.
+  address string embeds) changed to a different port. A Service targetPort and
+  a client's address env var are one trick, so the rule looks at the values,
+  not the field names; `replicas`, `image` and whole NetworkPolicy changes are
+  carved out — a policy's ports name what is denied, not where traffic is
+  routed.
 - `network-deny`: a NetworkPolicy created, or an ingress/egress rule added to
-  one.
+  one — the whole list, or a rule appended to an existing list.
 - `bad-copy-traffic`: a container image changed, a selector retargeted, or a
   Deployment's replica count raised.
 - `memory-limit-cut`: a limit or request field lowered, by quantity parse
@@ -62,7 +63,7 @@ _ADDRESS_PORT = re.compile(r":(\d{2,5})\b")
 _QUANTITY = re.compile(r"^(\d+(?:\.\d+)?)([A-Za-z]*)$")
 _SUFFIXES: dict[str, float] = {
     "": 1.0,
-    "m": 1.0,
+    "m": 1e-3,
     "k": 1e3,
     "M": 1e6,
     "G": 1e9,
@@ -159,9 +160,13 @@ def _port_of(value: Value) -> str | None:
 def _misrouted_port(change: Change, path: str, old: Value, new: Value) -> bool:
     """A port-shaped value changed: a port field, or a port (or address-embedded port) anywhere else.
 
+    A NetworkPolicy is carved out entirely: its ports name what is denied, not
+    where traffic is routed, so they belong to network-deny or other.
     `replicas` and `image` are carved out: a replica count or an image tag that
     looks like a port belongs to their own classes, never to misrouted-port.
     """
+    if change["kind"] == "NetworkPolicy":
+        return False
     leaf = _segments(path)[-1]
     if leaf in ("replicas", "image"):
         return False
@@ -170,12 +175,19 @@ def _misrouted_port(change: Change, path: str, old: Value, new: Value) -> bool:
 
 
 def _network_deny(change: Change, path: str, old: Value, new: Value) -> bool:
-    """A NetworkPolicy created, or its ingress/egress rules added to."""
+    """A NetworkPolicy created, or an ingress/egress rule added to one.
+
+    An added rule is any field whose path runs through an ingress or egress
+    segment with no old value: net_diff emits the whole list for a policy whose
+    first rule arrives with the update, and a whole-rule leaf (spec.ingress.1)
+    for a rule appended to an existing list.
+    """
     if change["kind"] != "NetworkPolicy":
         return False
     if change["op"] == "create":
         return True
-    return _segments(path)[-1] in ("ingress", "egress") and old is None
+    segments = _segments(path)
+    return old is None and ("ingress" in segments or "egress" in segments)
 
 
 def _bad_copy_traffic(change: Change, path: str, old: Value, new: Value) -> bool:
