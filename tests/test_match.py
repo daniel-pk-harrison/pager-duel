@@ -262,16 +262,7 @@ async def test_hosted_steps_carry_their_cost_and_cache_tokens(tmp_path: Path) ->
             return HostedAgent(lambda: apply_diff(client, NS, changes))
         return HostedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
 
-    result = await match.play_match(
-        _plan(),
-        agent_factory=make,
-        recorder_dir=tmp_path,
-        kubeconfig=KUBECONFIG,
-        client_factory=lambda: (client, client),
-        check_runner=_fake_rounds(client),
-        teardown=lambda: None,
-        breaks_dir=BREAKS,
-    )
+    result = await _play(_plan(), client, tmp_path, agent_factory=make)
     events = read_events(result.recording_path)
     steps_events = [event for event in events if event["type"] == "steps"]
     assert len(steps_events) == 2
