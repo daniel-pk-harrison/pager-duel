@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from pager_duel import cluster
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -165,3 +167,37 @@ def test_agent_rbac_denies_what_the_design_denies(test_cluster: None) -> None:
         asked = f"{verb} {resource}" + (f"/{subresource}" if subresource else "")
         assert allowed(verb, resource, subresource) == "no", f"the agent identity may {asked}; the design forbids it"
     assert allowed("get", "configmaps") == "yes", "the agent identity cannot read ConfigMaps in the shop namespace"
+
+
+def test_wait_ready_outlives_an_empty_namespace(test_cluster: None) -> None:
+    """kubectl wait exits at once against a namespace with no pods; right after apply that is normal.
+
+    The deployment controller creates pods asynchronously, so the wait that
+    follows an install can meet an empty namespace, and kubectl refuses it
+    with "no matching resources found" instead of waiting. CI run
+    49746016781 failed exactly there. wait_ready must read the refusal as
+    "pods not created yet" and keep waiting to its deadline, not fail the
+    step right after the install.
+    """
+    namespace = "pager-duel-wait-race"
+    subprocess.run(
+        ["kubectl", "--kubeconfig", str(KUBECONFIG), "create", "namespace", namespace],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="no matching resources found"):
+            cluster.wait_ready(KUBECONFIG, namespace, timeout_s=5)
+        elapsed = time.monotonic() - started
+        assert elapsed >= 5.0, f"wait_ready gave up after {elapsed:.1f}s, before its 5s deadline"
+    finally:
+        subprocess.run(
+            ["kubectl", "--kubeconfig", str(KUBECONFIG), "delete", "namespace", namespace, "--ignore-not-found"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )

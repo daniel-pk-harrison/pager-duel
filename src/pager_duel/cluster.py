@@ -7,6 +7,7 @@ subprocess, never as shell strings.
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -161,18 +162,32 @@ def uninstall_stand_in(kubeconfig: Path, namespace: str) -> None:
 
 
 def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
-    """Block until every pod in the namespace is Ready, or raise on timeout."""
-    _kubectl(
-        kubeconfig,
-        "wait",
-        "--for=condition=Ready",
-        "pods",
-        "--all",
-        "-n",
-        namespace,
-        f"--timeout={timeout_s}s",
-        timeout_s=timeout_s + 60,
-    )
+    """Block until every pod in the namespace is Ready, or raise on timeout.
+
+    Right after an apply the deployment controller has not created the pods
+    yet, and kubectl wait refuses an empty namespace at once ("no matching
+    resources found") instead of waiting. That refusal is not a failure:
+    retry until the deadline, which is what the timeout means here.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            _kubectl(
+                kubeconfig,
+                "wait",
+                "--for=condition=Ready",
+                "pods",
+                "--all",
+                "-n",
+                namespace,
+                f"--timeout={timeout_s}s",
+                timeout_s=timeout_s + 60,
+            )
+            return
+        except RuntimeError as err:
+            if "no matching resources found" not in str(err) or time.monotonic() >= deadline:
+                raise
+            time.sleep(1.0)
 
 
 def agent_token(kubeconfig: Path, namespace: str, *, sa: str = "pager-duel-agent", lifetime_s: int = 3600) -> str:
