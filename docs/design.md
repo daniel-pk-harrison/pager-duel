@@ -355,6 +355,17 @@ hold no kubeconfig of their own, their RBAC grants no `pods/portforward`,
 exposes no node ports.
 Typed arguments with schema validation; every call logged with input and output.
 
+Tool results hide who changed an object.
+`metadata.managedFields` names the program that last changed each field and when —
+the install shows up as `helm` and the referee's writes as `python-urllib3` — and in
+the milestone 1 recording the on-call model called that name the smoking gun: a model
+could win by reading it instead of working out what is wrong.
+Every result that carries a resource is stripped of the key before the model sees it,
+which brings tool results in line with the referee's own diff, where the key is noise
+already (section 8).
+Rollout history and events keep their content and their timestamps, as does every other
+operational fact: the fix hides the change's author, never the change itself.
+
 Limits, chosen from the trial's averages (on-call took 29 model calls per match):
 
 - breaker: 40 model steps, 20 minutes wall clock;
