@@ -1,0 +1,72 @@
+[
+  {
+    "name": "home",
+    "method": "GET",
+    "path": "/",
+    "body": null,
+    "expect": {"status": 200, "contains": "Standin Shop", "json_path": null}
+  },
+  {
+    "name": "catalog-api",
+    "method": "GET",
+    "path": "/api/catalog",
+    "body": null,
+    "expect": {"status": 200, "contains": "Widget", "json_path": "products.0.name"}
+  },
+  {
+    "name": "product-detail",
+    "method": "GET",
+    "path": "/product/widget",
+    "body": null,
+    "expect": {"status": 200, "contains": "Widget", "json_path": null}
+  },
+  {
+    "name": "product-detail-second",
+    "method": "GET",
+    "path": "/product/gadget",
+    "body": null,
+    "expect": {"status": 200, "contains": "Gadget", "json_path": null}
+  },
+  {
+    "name": "add-to-cart",
+    "method": "POST",
+    "path": "/cart/add",
+    "body": {"id": "widget"},
+    "expect": {"status": 200, "contains": "Widget", "json_path": null}
+  },
+  {
+    "name": "view-cart",
+    "method": "GET",
+    "path": "/cart",
+    "body": null,
+    "expect": {"status": 200, "contains": "Cart", "json_path": null}
+  },
+  {
+    "name": "cart-persistence",
+    "method": "GET",
+    "path": "/cart",
+    "body": null,
+    "expect": {"status": 200, "contains": "Widget", "json_path": null}
+  },
+  {
+    "name": "checkout",
+    "method": "POST",
+    "path": "/checkout",
+    "body": null,
+    "expect": {"status": 200, "contains": "order", "json_path": null}
+  },
+  {
+    "name": "checkout-again",
+    "method": "POST",
+    "path": "/checkout",
+    "body": null,
+    "expect": {"status": 200, "contains": "order", "json_path": null}
+  },
+  {
+    "name": "health",
+    "method": "GET",
+    "path": "/healthz",
+    "body": null,
+    "expect": {"status": 200, "contains": "ok", "json_path": null}
+  }
+]

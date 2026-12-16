@@ -1,0 +1,7 @@
+{
+  "products": [
+    {"id": "widget", "name": "Widget", "price_cents": 999, "description": "A small widget."},
+    {"id": "gadget", "name": "Gadget", "price_cents": 1999, "description": "A fine gadget."},
+    {"id": "doohickey", "name": "Doohickey", "price_cents": 499, "description": "A humble doohickey."}
+  ]
+}
