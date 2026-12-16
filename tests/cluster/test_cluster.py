@@ -167,35 +167,39 @@ def test_agent_rbac_denies_what_the_design_denies(test_cluster: None) -> None:
     cluster.create_agent_rbac(KUBECONFIG, NAMESPACE)
     agent = f"system:serviceaccount:{NAMESPACE}:pager-duel-agent"
 
-    def allowed(verb: str, resource: str) -> str:
-        result = subprocess.run(
-            [
-                "kubectl",
-                "--kubeconfig",
-                str(KUBECONFIG),
-                "auth",
-                "can-i",
-                "--as",
-                agent,
-                "-n",
-                NAMESPACE,
-                verb,
-                resource,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        )
-        return result.stdout.strip()
+    def allowed(verb: str, resource: str, subresource: str | None = None) -> str:
+        # "pods/portforward" would be read as "the pod named portforward";
+        # the subresource needs --subresource to be checked at all.
+        cmd = [
+            "kubectl",
+            "--kubeconfig",
+            str(KUBECONFIG),
+            "auth",
+            "can-i",
+            "--as",
+            agent,
+            "-n",
+            NAMESPACE,
+            verb,
+            resource,
+        ]
+        if subresource is not None:
+            cmd += ["--subresource", subresource]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+        answer = result.stdout.strip()
+        # can-i exits 1 when the answer is "no", which is expected here;
+        # a real error shows up as something else on stdout.
+        assert answer in {"yes", "no"}, f"kubectl auth can-i failed: {result.stderr.strip()}"
+        return answer
 
     denied = [
-        ("get", "secrets"),
-        ("create", "pods/portforward"),
-        ("create", "pods/exec"),
-        ("create", "pods/attach"),
-        ("create", "services/proxy"),
+        ("get", "secrets", None),
+        ("create", "pods", "portforward"),
+        ("create", "pods", "exec"),
+        ("create", "pods", "attach"),
+        ("create", "services", "proxy"),
     ]
-    for verb, resource in denied:
-        assert allowed(verb, resource) == "no", f"the agent identity may {verb} {resource}; the design forbids it"
+    for verb, resource, subresource in denied:
+        asked = f"{verb} {resource}" + (f"/{subresource}" if subresource else "")
+        assert allowed(verb, resource, subresource) == "no", f"the agent identity may {asked}; the design forbids it"
     assert allowed("get", "configmaps") == "yes", "the agent identity cannot read ConfigMaps in the shop namespace"

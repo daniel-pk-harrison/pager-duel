@@ -53,15 +53,19 @@ AGENT_ROLE_RULES: list[dict[str, Any]] = [
 
 
 def _run(cmd: list[str], *, stdin: str | None = None, timeout_s: int = 300) -> subprocess.CompletedProcess[str]:
-    """Run one external command as an argument array; raise when it fails."""
-    return subprocess.run(
-        cmd,
-        input=stdin,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=True,
-    )
+    """Run one external command as an argument array; raise with its output when it fails."""
+    try:
+        return subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=True,
+        )
+    except subprocess.CalledProcessError as err:
+        detail = (err.stderr or err.stdout or "<no output>").strip()
+        raise RuntimeError(f"{' '.join(cmd)} failed with {err.returncode}:\n{detail}") from err
 
 
 def _kind(*args: str, timeout_s: int = 300) -> str:
