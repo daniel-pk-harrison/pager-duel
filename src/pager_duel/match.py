@@ -267,6 +267,26 @@ class _World:
                 return result
             await asyncio.sleep(self.plan.heal_gap_s)
 
+    async def manifested_round(self, phase: str, window_s: float, gap_s: float) -> RoundResult:
+        """Rounds until one fails or the window runs out; the first failing round is the result.
+
+        A break can take minutes to show itself — a Deployment change only fails traffic once
+        the new pods have rolled out — so a single round at the moment of application judges
+        the measurement before the break can appear; two real matches were rejected that way.
+        The window is the no-action run's: the referee's established measure of how long a
+        break is given to matter. A window with no failing round is an honest "did not
+        reproduce", recorded round by round.
+        """
+        deadline = time.monotonic() + window_s
+        attempt = 0
+        while True:
+            attempt += 1
+            result = self.check()
+            self.emit({"type": "checks", "phase": phase, "round": attempt, "result": _round_result(result)})
+            if result.failed or time.monotonic() >= deadline:
+                return result
+            await asyncio.sleep(gap_s)
+
     def restart_workloads(self) -> None:
         """Restart every Deployment off the inventory, the referee's own repair action."""
         stamp = datetime.now(UTC).isoformat()
@@ -326,12 +346,13 @@ async def play_match(
         # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
         _load_break_if_scripted(plan, breaks_dir)
         checks = load_checks(plan.checks_path)
-        # The agent token's lifetime: the plan's own time limits plus the pinned ten minutes.
+        # The agent token's lifetime: the plan's own time limits — both sides, the no-action
+        # run and the replay's window — plus the pinned ten minutes.
         admin, agent = (
             client_factory()
             if client_factory is not None
             else build_clients(
-                kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
+                kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s * 2 + 600)
             )
         )
         world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
@@ -391,7 +412,7 @@ async def play_match(
         await world.undo(diff)
         repair = await world.settled_round("repair")
         apply_diff(admin, plan.namespace, diff)
-        replay = world.round("replay")
+        replay = await world.manifested_round("replay", plan.no_action_s, plan.heal_gap_s)
         # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
         repeats = bool(plan.fingerprints_seen) and is_repeat(fingerprint_set(diff), [plan.fingerprints_seen])
         validation = validate_break(diff, checks_after, no_action, replay, repair, plan.inventory, repeats)
