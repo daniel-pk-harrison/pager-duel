@@ -59,8 +59,11 @@ class KubernetesClient:
         token: str | None = None,
         known_good: Sequence[ResourceState] = (),
         timeout_s: float = 30.0,
+        rest: object = None,
     ) -> None:
-        self._rest: Any = cast("Any", client.ApiClient(configuration).rest_client)
+        # `rest` stands in for the library's REST client; production never passes it,
+        # the unit tests do, so the adapter is testable without a cluster.
+        self._rest: Any = rest if rest is not None else cast("Any", client.ApiClient(configuration).rest_client)
         self._host: str = configuration.host
         self._token = token
         self._known_good = {(str(item["kind"]), str(item["metadata"]["name"])): item for item in known_good}
