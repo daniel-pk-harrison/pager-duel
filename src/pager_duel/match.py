@@ -10,6 +10,7 @@ arrays of Changes `load_break` returns unconverted.
 import asyncio
 import json
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -75,6 +76,8 @@ class MatchPlan:
     oncall_max_steps: int = 60
     wall_clock_s: float = 1200.0
     no_action_s: float = 1200.0
+    warmup_s: float = 600.0
+    warmup_gap_s: float = 2.0
     hold_rounds: int = 3
     hold_gap_s: float = 15.0
     check_deadline_s: float = CHECK_ROUND_DEADLINE_S
@@ -293,14 +296,26 @@ async def play_match(
                     "oncall_max_steps": plan.oncall_max_steps,
                     "wall_clock_s": plan.wall_clock_s,
                     "no_action_s": plan.no_action_s,
+                    "warmup_s": plan.warmup_s,
+                    "warmup_gap_s": plan.warmup_gap_s,
                     "hold_rounds": plan.hold_rounds,
                     "hold_gap_s": plan.hold_gap_s,
                 },
             }
         )
 
-        # 1. Healthy start: if the shop is not healthy there is no match.
+        # 1. Healthy start: a fresh install needs warm-up — the shop's own live tests
+        # poll up to 600 s for the first clean round — so the start polls until a full
+        # round passes or the budget runs out, recording every failed attempt. If no
+        # round passes inside the budget, there is no match.
         healthy = world.check()
+        attempts = 0
+        deadline = time.monotonic() + plan.warmup_s
+        while healthy.failed and time.monotonic() < deadline:
+            attempts += 1
+            world.emit({"type": "checks", "phase": "warmup", "round": attempts, "result": _round_result(healthy)})
+            await asyncio.sleep(plan.warmup_gap_s)
+            healthy = world.check()
         world.emit({"type": "health", "passed": not healthy.failed, "result": _round_result(healthy)})
         if healthy.failed:
             return MatchResult(None, None, recording)

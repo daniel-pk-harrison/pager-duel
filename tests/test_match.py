@@ -131,6 +131,9 @@ def _plan(fingerprints_seen: frozenset[str] = frozenset()) -> match.MatchPlan:
         hold_rounds=2,
         hold_gap_s=0.0,
         restart_settle_s=0.0,
+        # The fake world answers instantly: no warm-up polling in the fast tests.
+        warmup_s=0.0,
+        warmup_gap_s=0.0,
     )
 
 
@@ -263,6 +266,38 @@ async def test_cluster_teardown_runs_on_failure(tmp_path: Path) -> None:
     calls.clear()
     await play(keep_cluster=True)
     assert calls == []
+
+
+@pytest.mark.anyio
+async def test_healthy_start_polls_until_the_cold_shop_warms_up(tmp_path: Path) -> None:
+    """A fresh install needs warm-up: the first rounds fail, the healthy start polls until one passes.
+
+    Every failed attempt is recorded as a warmup round; the match is played on the passing
+    round, so a cold shop that warms up inside the budget is not thrown away as "no match".
+    """
+    client = FakeClient(_healthy())
+    attempts = {"n": 0}
+    stateful = _fake_rounds(client)
+
+    def warming_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        attempts["n"] += 1
+        names = [check.name for check in checks]
+        if attempts["n"] <= 2:
+            return RoundResult(
+                passed=[], failed=names, observed={name: "connection error: timed out" for name in names}
+            )
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), warmup_s=600.0, warmup_gap_s=0.0)
+    result = await _play(plan, client, tmp_path, check_runner=warming_round)
+
+    events = read_events(result.recording_path)
+    warmups = [event for event in events if event["type"] == "checks" and event["phase"] == "warmup"]
+    assert len(warmups) == 2
+    assert all(event["result"]["failed"] for event in warmups)
+    health = next(event for event in events if event["type"] == "health")
+    assert health["passed"] is True
+    assert result.verdict is not None
 
 
 @pytest.mark.anyio
