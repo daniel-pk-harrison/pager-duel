@@ -105,8 +105,12 @@ class ScriptedAgent:
         return AgentResult(steps=[step], stopped_by="done")
 
 
-def _factory(client: FakeClient, changes: list[dict[str, Any]]) -> match.AgentFactory:
-    def make(side: str, model: str, server: Server[Any]) -> ScriptedAgent:
+def _factory(
+    client: FakeClient, changes: list[dict[str, Any]], alerts: list[tuple[str, str]] | None = None
+) -> match.AgentFactory:
+    def make(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        if alerts is not None:
+            alerts.append((side, alert))
         if side == "breaker":
             return ScriptedAgent(lambda: apply_diff(client, NS, changes))
         return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
@@ -157,7 +161,13 @@ async def _play(
 async def test_full_match_records_every_stage(tmp_path: Path) -> None:
     """One won match writes every event the design names, in the north star's order."""
     client = FakeClient(_healthy())
-    result = await _play(_plan(), client, tmp_path)
+    alerts: list[tuple[str, str]] = []
+    result = await _play(
+        _plan(),
+        client,
+        tmp_path,
+        agent_factory=_factory(client, match.load_break("standin-wrong-port", BREAKS), alerts),
+    )
     assert result.validation is not None
     assert result.validation.passed
     assert result.verdict is not None
@@ -198,6 +208,8 @@ async def test_full_match_records_every_stage(tmp_path: Path) -> None:
     assert "connection refused" in alert
     for leak in ("targetPort", "53117", "fake-breaker", "standin-wrong-port"):
         assert leak not in alert
+    # The factory handed the on-call agent the very alert the recording holds; the breaker got none.
+    assert alerts == [("breaker", ""), ("oncall", alert)]
 
 
 @pytest.mark.anyio
@@ -205,7 +217,7 @@ async def test_failed_break_is_recorded_and_match_stops(tmp_path: Path) -> None:
     """A break that fails no checks is recorded with its rules and the match ends there."""
     client = FakeClient(_healthy())
     result = await _play(
-        _plan(), client, tmp_path, agent_factory=lambda side, model, server: ScriptedAgent(lambda: None)
+        _plan(), client, tmp_path, agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None)
     )
     assert result.validation is not None
     assert not result.validation.passed
@@ -263,7 +275,7 @@ async def test_known_good_reset_deletes_what_the_breaker_created(tmp_path: Path)
         {"op": "create", "kind": "NetworkPolicy", "name": "rogue", "fields": {"spec": (None, rogue_spec)}}
     ]
 
-    def make(side: str, model: str, server: Server[Any]) -> ScriptedAgent:
+    def make(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
         if side == "breaker":
             return ScriptedAgent(lambda: apply_diff(client, NS, create_rogue))
         return ScriptedAgent(lambda: None)
@@ -301,7 +313,7 @@ async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None
             _plan(),
             client,
             tmp_path,
-            agent_factory=lambda side, model, server: ScriptedAgent(lambda: None),
+            agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
             check_runner=sick_from_the_reset,
         )
 
@@ -315,7 +327,7 @@ async def test_malformed_break_or_checks_still_tear_down(tmp_path: Path) -> None
     async def play(plan: match.MatchPlan) -> None:
         await match.play_match(
             plan,
-            agent_factory=lambda side, model, server: ScriptedAgent(lambda: None),
+            agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
             recorder_dir=tmp_path,
             kubeconfig=KUBECONFIG,
             client_factory=lambda: (client, client),
