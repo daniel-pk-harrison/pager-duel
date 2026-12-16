@@ -165,7 +165,13 @@ def test_scripted_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> N
 
 
 def test_scripted_netpol_deny_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> None:
-    """The second scripted match: a NetworkPolicy denying frontend → backend traffic, fixed by deleting it."""
+    """The second scripted match: a NetworkPolicy denying frontend → backend traffic, fixed by deleting it.
+
+    Needs a kind cluster that enforces NetworkPolicies: kind enforces them by
+    default from v0.24 (kindnetd embeds kube-network-policies), and CI pins
+    kind v0.33.0 on ubuntu-24.04. Without enforcement the validation's
+    checks-fail rule goes false and this test fails loudly.
+    """
     cluster.install_stand_in(KUBECONFIG, NAMESPACE)
     cluster.wait_ready(KUBECONFIG, NAMESPACE, timeout_s=180)
     cluster.create_agent_rbac(KUBECONFIG, NAMESPACE)
