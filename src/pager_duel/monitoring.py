@@ -84,6 +84,17 @@ _HEALTH_PROBES: dict[str, str] = {
     "log_query": f"{MONITORING_ENDPOINTS['log_query'][0]}?q=*:*",
 }
 
+# The four v3 endpoints each answer in their own envelope, and this is the
+# reader's copy of what each one returns. A test pins this map to the same
+# fixed list the gate checks, one key per endpoint, so an endpoint cannot join
+# the list unhandled or be handled off-list.
+_TRACE_ENVELOPES: dict[str, tuple[str, ...]] = {
+    "/jaeger/ui/api/v3/traces": ("result", "resourceSpans"),
+    "/jaeger/ui/api/v3/trace-summaries": ("summaries",),
+    "/jaeger/ui/api/v3/services": ("services",),
+    "/jaeger/ui/api/v3/operations": ("operations",),
+}
+
 
 def _check_query(tool: str, query: str) -> None:
     """The fixed-endpoint gate, this module's own copy.
@@ -175,7 +186,10 @@ class MonitoringReaderImpl:
         return payload["data"]["result"]
 
     def traces(self, query: str) -> list[dict[str, Any]]:
-        return self._query("trace_query", query)["data"]
+        payload: Any = self._query("trace_query", query)
+        for key in _TRACE_ENVELOPES[query.partition("?")[0]]:
+            payload = payload[key]
+        return payload
 
     def logs(self, query: str) -> list[dict[str, Any]]:
         return self._query("log_query", query)["hits"]["hits"]
