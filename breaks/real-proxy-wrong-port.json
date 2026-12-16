@@ -1,0 +1,10 @@
+[
+  {
+    "op": "update",
+    "kind": "Service",
+    "name": "frontend-proxy",
+    "fields": {
+      "spec.ports.0.targetPort": [8080, 53117]
+    }
+  }
+]
