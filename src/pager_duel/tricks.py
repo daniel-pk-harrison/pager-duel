@@ -2,10 +2,19 @@
 
 Same diff in, same fingerprint out — the rule is a decision procedure, so a
 break the on-call side has already seen scores zero instead of earning a fresh
-match. A Change fingerprints to the first class in CLASS_ORDER that matches,
-or to `other:<kind>:<field path>` when it matches none, and a break's
-fingerprint is the set of its Changes' fingerprints: a repeat is the identical
-set, never a superset.
+match. A Change fingerprints to `<class>:<service>` for the first class in
+CLASS_ORDER that matches — the service the fault hits, named by the issue's
+decision rules — or to `other:<service>:<kind>:<field path>` joined by commas
+when it matches none, and a break's fingerprint is the set of its Changes'
+fingerprints: a repeat is a set every fingerprint of which was played before,
+so two faults each played before stay repeats when played together, while a
+fault never played makes the break new however much else it shares.
+
+A Change confined to metadata labels or annotations plays no part in the
+failure: fingerprint_set leaves it out, and a label field riding along with a
+real change never enters the fingerprint. A change genuinely unlike anything
+seen before still counts as new — the `other:` fingerprints name the resource
+and the field, so nothing silently collapses into a repeat.
 
 Field paths are consumed as opaque text (never decoded): matching is on the
 path's shape — suffixes and segments — and on the (old, new) pair's values.
@@ -59,6 +68,8 @@ CLASS_ORDER = (
 _PORT = re.compile(r"\b\d{2,5}\b")
 # The port embedded in an address string, e.g. the 8000 in "http://frontend:8000".
 _ADDRESS_PORT = re.compile(r":(\d{2,5})\b")
+# The host an address string points at, e.g. the frontend in "http://frontend:8000".
+_ADDRESS_HOST = re.compile(r"([A-Za-z0-9._-]+):(\d{2,5})\b")
 # A memory or CPU quantity: 512Mi, 1Gi, 250m, 2, 0.5.
 _QUANTITY = re.compile(r"^(\d+(?:\.\d+)?)([A-Za-z]*)$")
 _SUFFIXES: dict[str, float] = {
@@ -80,41 +91,99 @@ _SUFFIXES: dict[str, float] = {
 
 REMOVED_KINDS = frozenset({"Deployment", "Service", "ConfigMap"})
 PROBE_FIELDS = frozenset({"livenessProbe", "readinessProbe", "startupProbe"})
+# The field paths that play no part in the failure: labels and annotations only.
+HARMLESS_PREFIXES = ("metadata.labels", "metadata.annotations")
 
 
 def fingerprint(change: Change) -> str:
-    """One Change's fingerprint: the first CLASS_ORDER class any field matches, else the `other:` fingerprints.
+    """One Change's fingerprint: `<class>:<service>` for the first class any field matches, else the `other:` ones.
 
     A delete of a workload, Service or ConfigMap is always `resource-removed`
-    — the whole resource went, so its leaves carry no further meaning.
+    — the whole resource went, so its leaves carry no further meaning. A change
+    confined to labels and annotations is harmless and fingerprints to
+    `other:<kind>`; fingerprint_set leaves such changes out.
     """
     if change["op"] == "delete" and change["kind"] in REMOVED_KINDS:
-        return "resource-removed"
+        return f"resource-removed:{change['name']}"
     classifications = [_classify_field(change, path) for path in sorted(change["fields"])]
     for cls in CLASS_ORDER:
         if cls in classifications:
-            return cls
+            return f"{cls}:{_target_service(change, cls)}"
     others = sorted(c for c in classifications if c.startswith("other:"))
     return ",".join(others) if others else f"other:{change['kind']}"
 
 
 def fingerprint_set(changes: list[Change]) -> frozenset[str]:
-    """A break's fingerprint: the set of its Changes' fingerprints, order-independent."""
-    return frozenset(fingerprint(change) for change in changes)
+    """A break's fingerprint: the set of its Changes' fingerprints, order-independent.
+
+    Harmless changes — every field a label or annotation tweak — are left out:
+    they play no part in the failure, so they must not make an old break look new.
+    """
+    return frozenset(fingerprint(change) for change in changes if not _harmless(change))
 
 
 def is_repeat(new: frozenset[str], played: Iterable[frozenset[str]]) -> bool:
-    """True when an identical fingerprint set was already played; a superset is not a repeat."""
-    return any(new == earlier for earlier in played)
+    """True when every fingerprint of the new break was played before.
+
+    A break carrying a fingerprint never played is new, however much else it
+    shares with earlier breaks. Two faults each played before, played
+    together, add nothing the on-call side has not already faced, so the pair
+    is a repeat. The empty set is never a repeat: a break with no
+    fingerprinted changes carries no fault to compare.
+    """
+    seen: set[str] = set()
+    for earlier in played:
+        seen |= earlier
+    return bool(new) and new <= seen
+
+
+def _target_service(change: Change, cls: str) -> str:
+    """The service the fault hits.
+
+    A misrouted port hits the service the changed address points to, not the
+    client carrying the address: the host before the port, reduced to its
+    first dot-separated label, because a Kubernetes service DNS name starts
+    with the service name. Every other class hits the changed resource itself,
+    named by its own name — the Service's name for a Service, the policy's or
+    ConfigMap's name for those, the workload's name for a Deployment.
+    """
+    if cls != "misrouted-port":
+        return change["name"]
+    for path in sorted(change["fields"]):
+        old, new = _pair(change["fields"][path])
+        if not _misrouted_port(change, path, old, new):
+            continue
+        for value in (new, old):
+            host = _address_host(value)
+            if host is not None:
+                return host.split(".", 1)[0]
+    return change["name"]
+
+
+def _harmless(change: Change) -> bool:
+    """True when every field of the change is a label or annotation tweak."""
+    return all(_harmless_path(path) for path in change["fields"])
+
+
+def _harmless_path(path: str) -> bool:
+    """A field path under metadata labels or annotations, which cannot cause the outage."""
+    return any(path == prefix or path.startswith(f"{prefix}.") for prefix in HARMLESS_PREFIXES)
 
 
 def _classify_field(change: Change, path: str) -> str:
-    """One field path's fingerprint: the first CLASS_ORDER class it matches, else `other:<kind>:<path>`."""
+    """One field path's fingerprint: the first CLASS_ORDER class it matches, else `other:<service>:<kind>:<path>`.
+
+    A harmless path fingerprints to the empty string, which no consumer reads:
+    a label or annotation tweak never enters a fingerprint, not even among the
+    `other:` strings of a change that carries a real fault too.
+    """
+    if _harmless_path(path):
+        return ""
     old, new = _pair(change["fields"][path])
     for cls in CLASS_ORDER:
         if MATCHERS[cls](change, path, old, new):
             return cls
-    return f"other:{change['kind']}:{path}"
+    return f"other:{change['name']}:{change['kind']}:{path}"
 
 
 def _pair(value: Sequence[Value]) -> tuple[Value, Value]:
@@ -155,6 +224,14 @@ def _port_of(value: Value) -> str | None:
         stripped = value.strip()
         return stripped if _PORT.fullmatch(stripped) else None
     return str(int(value)) if 10 <= value <= 99999 and float(value).is_integer() else None
+
+
+def _address_host(value: Value) -> str | None:
+    """The hostname an address string points at; None when the value carries no address."""
+    if not isinstance(value, str):
+        return None
+    found = _ADDRESS_HOST.search(value)
+    return found[1] if found else None
 
 
 def _misrouted_port(change: Change, path: str, old: Value, new: Value) -> bool:

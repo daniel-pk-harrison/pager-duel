@@ -117,13 +117,17 @@ async def test_step_limit_ends_the_match_cleanly() -> None:
     """A model that never stops acting ends at exactly max_steps model calls, recorded, not crashed."""
     clock = FakeClock()
     adapter = FakeAdapter([_answer(calls=(("k8s_get", {"kind": "Deployment", "name": "frontend"}),))] * 10, clock=clock)
-    agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=["misrouted-port"], max_steps=3, clock=clock)
+    agent = BreakerAgent(
+        adapter, _breaker_server(), fingerprints_seen=["misrouted-port:cart"], max_steps=3, clock=clock
+    )
     result = await agent.run()
     assert result.stopped_by == "step-limit"
     assert len(result.steps) == 3
     assert len(adapter.received) == 3
-    # The breaker is shown its earlier fingerprints before it plays.
-    assert "misrouted-port" in json.dumps(adapter.received[0])
+    # The breaker is shown its earlier fingerprints before it plays, each naming the fault type and the service hit.
+    shown = json.dumps(adapter.received[0])
+    assert "misrouted-port" in shown
+    assert "cart" in shown
 
 
 @pytest.mark.anyio
