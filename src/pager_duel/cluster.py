@@ -148,9 +148,10 @@ def build_stand_in_image() -> None:
 
 
 def install_stand_in(kubeconfig: Path, namespace: str = "shop") -> None:
-    """Build the stand-in image, load it into the cluster, then apply the shop manifests."""
+    """Resolve the cluster, build the stand-in image, load it, then apply the shop manifests."""
+    name = _cluster_name_from_kubeconfig(kubeconfig)
     build_stand_in_image()
-    _kind("load", "docker-image", "--name", _cluster_name_from_kubeconfig(kubeconfig), IMAGE, timeout_s=900)
+    _kind("load", "docker-image", "--name", name, IMAGE, timeout_s=900)
     _kubectl(kubeconfig, "apply", "-f", "-", stdin=_render_manifests(namespace))
 
 
