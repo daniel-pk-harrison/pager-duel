@@ -11,7 +11,7 @@ import asyncio
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +23,7 @@ from pager_duel import cluster
 from pager_duel.agents import AgentResult
 from pager_duel.checks import CHECK_COUNT, REQUEST_TIMEOUT_S, Check, RoundResult, load_checks, run_round
 from pager_duel.kubeclient import build_clients, serves
-from pager_duel.recording import Event, append_event
+from pager_duel.recording import Event, append_event, read_events
 from pager_duel.referee import REPEAT_WHY, Validation, Verdict, judge, validate_break
 from pager_duel.resources import resource_id
 from pager_duel.snapshot import Change, ResourceState, apply_diff, capture, invert_diff, net_diff
@@ -107,6 +107,30 @@ def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
         if not isinstance(entry, dict) or not {"op", "kind", "name", "fields"} <= set(cast("dict[str, Any]", entry)):
             raise ValueError(f"{path}: every Change needs op, kind, name and fields")
     return cast("list[Change]", entries)
+
+
+def seen_fingerprints(paths: Sequence[Path], breaker_model: str) -> frozenset[str]:
+    """The breaks the given recordings show `breaker_model` already played, as a fingerprint set.
+
+    A file with no `match` event is not a match recording: a ValueError names the file.
+    A recording whose requested breaker was a different model contributes nothing — the
+    repeat rule is per model (north star section 4). A recording that ended before any
+    break contributes nothing, legitimately. Each recorded diff is fingerprinted as
+    recorded: JSON turned the Changes' field tuples into arrays, and the fingerprint
+    must not drift across that round-trip.
+    """
+    seen: set[str] = set()
+    for path in paths:
+        events = read_events(path)
+        match_events = [event for event in events if event.get("type") == "match"]
+        if not match_events:
+            raise ValueError(f"{path}: not a match recording; it holds no match event")
+        if match_events[0].get("requested_breaker_model") != breaker_model:
+            continue
+        for event in events:
+            if event.get("type") == "break":
+                seen |= fingerprint_set(cast("list[Change]", event["diff"]))
+    return frozenset(seen)
 
 
 def _load_break_if_scripted(plan: MatchPlan, breaks_dir: Path) -> None:

@@ -17,8 +17,8 @@ from pager_duel import match
 from pager_duel.agents import AgentResult, Step
 from pager_duel.checks import Check, RoundResult
 from pager_duel.models import Usage
-from pager_duel.recording import read_events
-from pager_duel.referee import WIN_WHY, recompute_verdict
+from pager_duel.recording import append_event, read_events
+from pager_duel.referee import REPEAT_WHY, WIN_WHY, recompute_verdict
 from pager_duel.snapshot import apply_diff, invert_diff
 from pager_duel.tricks import fingerprint_set
 
@@ -565,3 +565,90 @@ def test_the_netpol_deny_script_creates_a_denying_policy() -> None:
     }
 
     assert fingerprint_set([change]) == {"network-deny:backend-quarantine"}
+
+
+# Hand-built break diffs in their recorded shape: JSON holds the field pairs as arrays.
+WRONG_PORT_DIFF: list[dict[str, Any]] = [
+    {"op": "update", "kind": "Service", "name": "frontend", "fields": {"spec.ports.0.targetPort": [8000, WRONG_PORT]}}
+]
+QUARANTINE_DIFF: list[dict[str, Any]] = [
+    {
+        "op": "create",
+        "kind": "NetworkPolicy",
+        "name": "backend-quarantine",
+        "fields": {"spec": [None, {"podSelector": {"matchLabels": {"app": "standin", "role": "backend"}}}]},
+    }
+]
+CONFIG_DIFF: list[dict[str, Any]] = [
+    {"op": "update", "kind": "ConfigMap", "name": "flagd-config", "fields": {"data.flags": ["on", "off"]}}
+]
+
+
+def _write_recording(path: Path, breaker_model: str, diffs: list[list[dict[str, Any]]]) -> None:
+    """A hand-built match recording: the schema line, the match event, then one break event per diff."""
+    append_event(path, {"type": "match", "break": "free", "requested_breaker_model": breaker_model})
+    for diff in diffs:
+        append_event(path, {"type": "break", "break": "free", "diff": diff, "repeats": False})
+
+
+def test_seen_fingerprints_come_from_the_same_models_recordings(tmp_path: Path) -> None:
+    """The union of the named model's recordings' break fingerprints; another model's contributes nothing."""
+    first, second, other = tmp_path / "first.jsonl", tmp_path / "second.jsonl", tmp_path / "other.jsonl"
+    _write_recording(first, "qwen4-35b", [WRONG_PORT_DIFF])
+    _write_recording(second, "qwen4-35b", [QUARANTINE_DIFF])
+    _write_recording(other, "another-model", [CONFIG_DIFF])
+
+    assert match.seen_fingerprints([first, second, other], "qwen4-35b") == {
+        "misrouted-port:frontend",
+        "network-deny:backend-quarantine",
+    }
+
+
+def test_a_file_that_is_not_a_match_recording_is_a_clear_error(tmp_path: Path) -> None:
+    """An empty file is not a match recording: a ValueError naming the path, before any fingerprinting."""
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty.jsonl"):
+        match.seen_fingerprints([empty], "qwen4-35b")
+
+
+def test_a_recording_that_ended_before_the_break_contributes_nothing(tmp_path: Path) -> None:
+    """A match event and nothing else is legitimate: the model was played but never broke, so nothing is seen."""
+    early = tmp_path / "early.jsonl"
+    append_event(early, {"type": "match", "break": "free", "requested_breaker_model": "qwen4-35b"})
+    assert match.seen_fingerprints([early], "qwen4-35b") == frozenset()
+
+
+@pytest.mark.anyio
+async def test_a_seeded_recording_makes_the_same_break_a_repeat(tmp_path: Path) -> None:
+    """The round-trip proof, end to end: a recorded diff fingerprints identically to a live one,
+    so seeding a second match from the first recording's file makes the same break a repeat —
+    validation fails on the repeat, the repeat verdict is recorded, and the on-call is never paged.
+
+    This fails if a recorded diff fingerprints differently from a live one, because JSON turned
+    the Changes' field tuples into arrays.
+    """
+    client = FakeClient(_healthy())
+    # Each match gets its own recorder directory: both recordings would otherwise share one
+    # timestamp-second filename and append_event would merge the two matches into one file.
+    first = await _play(_plan(), client, tmp_path / "first")
+    assert first.validation is not None
+    assert first.validation.passed, first.validation.rules
+
+    seen = match.seen_fingerprints([first.recording_path], "fake-breaker")
+    assert seen == {"misrouted-port:frontend"}
+
+    seeded_client = FakeClient(_healthy())
+    result = await _play(dataclasses.replace(_plan(), fingerprints_seen=seen), seeded_client, tmp_path / "second")
+
+    events = read_events(result.recording_path)
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["repeats"] is True
+    assert result.validation is not None
+    assert result.validation.repeats is True
+    assert not result.validation.passed
+    assert result.verdict is not None
+    assert not result.verdict.won
+    assert result.verdict.why == REPEAT_WHY
+    # The on-call was never paged: the only steps event is the breaker's.
+    assert [event["side"] for event in events if event["type"] == "steps"] == ["breaker"]
