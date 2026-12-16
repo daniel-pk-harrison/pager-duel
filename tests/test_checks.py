@@ -138,6 +138,15 @@ def test_load_checks_rejects_the_wrong_count(tmp_path: Path) -> None:
         load_checks(path)
 
 
+def test_load_checks_rejects_duplicate_names(tmp_path: Path) -> None:
+    path = tmp_path / "checks.json"
+    entries = json.loads(CHECKS_PATH.read_text(encoding="utf-8"))
+    entries[3]["name"] = entries[0]["name"]
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        load_checks(path)
+
+
 def test_malformed_base_url_fails_fast() -> None:
     with pytest.raises(ValueError, match="base_url"):
         run_round("not a url", load_checks(CHECKS_PATH))
@@ -187,6 +196,11 @@ def test_hold_needs_three_clean_rounds(fake: tuple[str, _State]) -> None:
 
     assert hold_passed(base_url, checks, rounds=3, gap_s=0.0, sleep=break_after_first_round) is False
     assert gaps == 1, "the hold must stop at the first failing round"
+
+
+def test_hold_rejects_a_zero_round_count() -> None:
+    with pytest.raises(ValueError, match="rounds"):
+        hold_passed("http://127.0.0.1:1", load_checks(CHECKS_PATH), rounds=0)
 
 
 def test_every_check_fails_when_the_shop_is_down() -> None:

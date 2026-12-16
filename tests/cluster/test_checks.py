@@ -90,20 +90,26 @@ def _frontend_forward() -> Generator[str]:
 
 
 def _wait_for_round(base_url: str, timeout_s: float = 120.0, *, clean: bool = True) -> RoundResult:
-    """Poll the real runner until the frontend answers at all; a fresh pod or forward needs a moment.
+    """Poll the real runner until the frontend serves the round being waited for.
 
-    With clean=True it also waits for a whole round to pass, which the fault
-    test must not use: there the checkout failures are the point.
+    clean=True waits for a whole round to pass. clean=False waits for the
+    pinned fault's exact signature — only the checkout pair failing — so a
+    transient blip on any other check cannot end the wait and fail the
+    assertion downstream. A fresh pod or forward needs a moment either way.
     """
     checks = load_checks(CHECKS_PATH)
     deadline = time.monotonic() + timeout_s
     while True:
         result = run_round(base_url, checks)
-        reachable = not any(problem.startswith("connection error") for problem in result.observed.values())
-        if (clean and not result.failed) or (not clean and reachable):
+        if clean:
+            ready = not result.failed
+        else:
+            reachable = not any(problem.startswith("connection error") for problem in result.observed.values())
+            ready = reachable and result.failed == CHECKOUT_NAMES
+        if ready:
             return result
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"the frontend at {base_url} never served a reachable round")
+            raise RuntimeError(f"the frontend at {base_url} never served the expected round")
         time.sleep(1.0)
 
 

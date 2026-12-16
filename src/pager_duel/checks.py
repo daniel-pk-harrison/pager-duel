@@ -112,6 +112,11 @@ def load_checks(path: Path) -> tuple[Check, ...]:
     checks = tuple(_parse_check(entry, f"{path}[{index}]") for index, entry in enumerate(entries))
     if len(checks) != CHECK_COUNT:
         raise ValueError(f"{path}: expected exactly {CHECK_COUNT} checks, got {len(checks)}")
+    names = [check.name for check in checks]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        # Duplicate names would silently collapse in the round result's observed map.
+        raise ValueError(f"{path}: duplicate check names {duplicates}")
     return checks
 
 
@@ -183,6 +188,8 @@ def hold_passed(
     round ends the hold without a trailing wait. `sleep` is injectable so
     tests run in milliseconds instead of minutes; production keeps time.sleep.
     """
+    if rounds < 1:
+        raise ValueError(f"rounds must be at least 1, got {rounds}")
     for index in range(rounds):
         if index:
             sleep(gap_s)
