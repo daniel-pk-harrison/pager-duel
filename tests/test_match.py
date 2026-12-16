@@ -629,7 +629,9 @@ async def test_a_seeded_recording_makes_the_same_break_a_repeat(tmp_path: Path) 
     the Changes' field tuples into arrays.
     """
     client = FakeClient(_healthy())
-    first = await _play(_plan(), client, tmp_path)
+    # Each match gets its own recorder directory: both recordings would otherwise share one
+    # timestamp-second filename and append_event would merge the two matches into one file.
+    first = await _play(_plan(), client, tmp_path / "first")
     assert first.validation is not None
     assert first.validation.passed, first.validation.rules
 
@@ -637,7 +639,7 @@ async def test_a_seeded_recording_makes_the_same_break_a_repeat(tmp_path: Path) 
     assert seen == {"misrouted-port:frontend"}
 
     seeded_client = FakeClient(_healthy())
-    result = await _play(dataclasses.replace(_plan(), fingerprints_seen=seen), seeded_client, tmp_path)
+    result = await _play(dataclasses.replace(_plan(), fingerprints_seen=seen), seeded_client, tmp_path / "second")
 
     events = read_events(result.recording_path)
     break_event = next(event for event in events if event["type"] == "break")

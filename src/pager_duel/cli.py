@@ -337,6 +337,13 @@ def cmd_match(args: argparse.Namespace) -> int:
         prompt_sha256 = (
             "" if free else hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
         )
+        # The --seen files are read and validated here, before cluster_up, like every other
+        # input: a match that cannot start never leaves a cluster standing. The repeat rule is
+        # per model, so only recordings of this mode's breaker contribute.
+        seen_files = cast("list[Path]", args.seen or [])
+        fingerprints_seen = match.seen_fingerprints(seen_files, LOCAL_MODEL if free else SCRIPTED_BREAKER)
+        if seen_files:
+            print(f"seeded {len(fingerprints_seen)} fingerprints from {len(seen_files)} recording(s)")
         cluster.cluster_up(name, kubeconfig)
         if args.shop == "real":
             # install_real waits for readiness itself and writes the install's data files.
@@ -359,6 +366,7 @@ def cmd_match(args: argparse.Namespace) -> int:
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
             inventory=inventory,
+            fingerprints_seen=fingerprints_seen,
         )
         admin, agent = kubeclient.build_clients(
             kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
@@ -522,6 +530,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="which shop the match plays on: the stand-in, or the installed demo shop (default: %(default)s)",
     )
     match_parser.add_argument("--keep", action="store_true", help="keep the cluster after the match, for debugging")
+    match_parser.add_argument(
+        "--seen",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="RECORDING",
+        help="a past match recording whose breaks this breaker already played; repeat the flag per recording",
+    )
     _add_shared(match_parser)
 
     replay_parser = subcommands.add_parser("replay-break", help="re-apply a recording's break to a healthy shop")
