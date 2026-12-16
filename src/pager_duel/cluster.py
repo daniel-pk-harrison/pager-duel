@@ -138,8 +138,18 @@ def _render_manifests(namespace: str) -> str:
     )
 
 
+def build_stand_in_image() -> None:
+    """Build the stand-in shop image locally: kind can only load an image Docker already has.
+
+    Rebuilds are near-instant on Docker's layer cache, so the install always
+    builds rather than probing for an image that may be stale.
+    """
+    _run(["docker", "build", "-t", IMAGE, str(MANIFESTS_PATH.parent)], timeout_s=600)
+
+
 def install_stand_in(kubeconfig: Path, namespace: str = "shop") -> None:
-    """Load the stand-in image into the cluster, then apply the shop manifests."""
+    """Build the stand-in image, load it into the cluster, then apply the shop manifests."""
+    build_stand_in_image()
     _kind("load", "docker-image", "--name", _cluster_name_from_kubeconfig(kubeconfig), IMAGE, timeout_s=900)
     _kubectl(kubeconfig, "apply", "-f", "-", stdin=_render_manifests(namespace))
 
