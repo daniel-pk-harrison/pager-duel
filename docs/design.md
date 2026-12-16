@@ -97,6 +97,7 @@ src/pager_duel/
   agents.py       the two LangGraph graphs, prompts, step and time limits
   tools.py        the MCP server: allowlisted cluster and observability tools
   models.py       thin provider adapters; SDK types stop here
+  kubeclient.py   the real Kubernetes client: one adapter for snapshot and tools
   recording.py    the JSONL event log and its schema
   ledger.py       the SQLite run ledger: status, resume, budget
   results.py      tables and margins of error from recordings
@@ -129,6 +130,10 @@ possible and testable against fixed fixtures.
   reads of the monitoring stack are limited to the fixed read-only query
   endpoints (section 10); and the referee re-checks the inventory from the
   snapshot diff at validation (section 8, rule 5), independent of the allowlist.
+  The fixed-endpoint limit governs HTTP queries into the monitoring stack only:
+  reading inventory resources through the Kubernetes API inside the shop
+  namespace stays allowed for both sides, because the agent identity's RBAC
+  grants in-namespace reads and the allowlist refuses only the writes.
 - Two known faults of that chart are handled at install, not at match time:
   the workload that runs out of memory at its default limit gets its limit raised
   (the value is recorded in the install file and in the match recording), and the

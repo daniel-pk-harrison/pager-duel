@@ -15,9 +15,11 @@ copy on top. A wrong entry over-refuses; it cannot under-refuse, because this
 module performs no HTTP itself.
 
 Every call is logged with its input and its output on the `pager_duel.tools`
-logger; the orchestration turns those records into the recording's `steps` events.
+logger; the recording's `steps` events are built by the orchestration from the
+agents' step records, and these logs are the server-side audit of the same calls.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -82,7 +84,7 @@ class KubeClient(Protocol):
     """The cluster calls this module needs, namespace fixed by the server.
 
     A superset of `snapshot.Client`'s four, so one adapter serves both the
-    referee's diff work and the tools. Task 10 wires the real one.
+    referee's diff work and the tools. `kubeclient.KubernetesClient` is the real one.
     """
 
     def get(self, kind: str, namespace: str, name: str) -> dict[str, Any] | None: ...
@@ -418,7 +420,10 @@ def make_server(
             if handler is None:
                 raise _Refused(f"{name!r} is not on the {side} side's allowlist")
             _check_unknown(arguments, _TOOL_ARGS[name])
-            payload = handler(arguments)
+            # The real kubernetes client is blocking and has no async twin, so the
+            # handlers run in a worker thread: the event loop stays free for the
+            # duration of a cluster call instead of stalling behind it.
+            payload = await asyncio.to_thread(handler, arguments)
         except _Refused as refusal:
             payload = {"refused": str(refusal)}
             is_error = True

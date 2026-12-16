@@ -164,6 +164,13 @@ def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
     )
 
 
+def agent_token(kubeconfig: Path, namespace: str, *, sa: str = "pager-duel-agent", lifetime_s: int = 3600) -> str:
+    """Issue the agent identity's token, as an argument array; the lifetime covers the match."""
+    return _kubectl(
+        kubeconfig, "create", "token", sa, "-n", namespace, f"--duration={lifetime_s}s", timeout_s=60
+    ).strip()
+
+
 def create_agent_rbac(kubeconfig: Path, namespace: str, sa: str = "pager-duel-agent") -> None:
     """The agent identity: one ServiceAccount and namespace-scoped Role.
 
