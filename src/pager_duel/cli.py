@@ -144,9 +144,10 @@ def service_forward_round(
             stderr=subprocess.DEVNULL,
         )
         try:
-            if not _wait_for_bind(local_port):
+            # The bind alone proves nothing: a stranger on the port binds it too. This round's own forward must be alive.
+            if not _wait_for_bind(local_port) or forward.poll() is not None:
                 names = [check.name for check in checks]
-                note = f"the port-forward to {service} never came up"
+                note = f"the port-forward to {service} never came up or died"
                 return RoundResult(passed=[], failed=names, observed={name: note for name in names})
             return run_round(base_url, checks)
         finally:
@@ -214,10 +215,10 @@ def _setup_stand_in(name: str, kubeconfig: Path) -> kubeclient.KubernetesClient:
     return admin
 
 
-def _teardown(kubeconfig: Path) -> None:
-    """The cluster down, best effort: a kubeconfig that never came up has nothing to delete."""
-    with contextlib.suppress(RuntimeError):
-        cluster.teardown(kubeconfig)
+def _teardown(name: str, kubeconfig: Path) -> None:
+    """The cluster down by name, best effort: an unknown name is a no-op, and OSError covers a machine without kind."""
+    with contextlib.suppress(OSError, RuntimeError):
+        cluster.cluster_down(name, kubeconfig)
 
 
 def cmd_cluster_up(args: argparse.Namespace) -> int:
@@ -248,11 +249,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     oncall_model = require_local_model(args.on_call)
     name = require_cluster_name(args.name)
     kubeconfig = Path(args.kubeconfig)
-    # A malformed break script fails here, before a cluster exists to tear down.
-    changes = match.load_break(args.break_name, BREAKS_DIR)
-    prompt_sha256 = hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
-    entered = False
     try:
+        # A malformed break script fails here, before a cluster exists; the teardown below is then a no-op.
+        changes = match.load_break(args.break_name, BREAKS_DIR)
+        prompt_sha256 = hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
         cluster.cluster_up(name, kubeconfig)
         cluster.install_stand_in(kubeconfig, NAMESPACE)
         cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
@@ -270,8 +270,6 @@ def cmd_match(args: argparse.Namespace) -> int:
             kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
-        # From the moment play_match is entered its `finally` owns the teardown; before it, the CLI does.
-        entered = True
         try:
             result = asyncio.run(
                 match.play_match(
@@ -286,12 +284,16 @@ def cmd_match(args: argparse.Namespace) -> int:
                     breaks_dir=BREAKS_DIR,
                 )
             )
-        except match.MatchError as err:
+        except (OSError, ValueError, match.MatchError) as err:
             print(f"error: {err}", file=sys.stderr)
             return 1
+    except (OSError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
     finally:
-        if not entered and not args.keep:
-            _teardown(kubeconfig)
+        # Unconditional and by name: play_match's teardown may have run already; an unknown name is a no-op.
+        if not args.keep:
+            _teardown(name, kubeconfig)
     print(f"recording: {result.recording_path}")
     if result.verdict is not None:
         print(f"verdict: {result.verdict.why}")
@@ -331,7 +333,7 @@ def cmd_replay_break(args: argparse.Namespace) -> int:
         time.sleep(REPLAY_SETTLE_S)
         replayed = runner(base_url, checks)
     finally:
-        _teardown(kubeconfig)
+        _teardown(name, kubeconfig)
     print(f"the recording failed: {sorted(expected)}")
     print(f"the replay failed: {sorted(replayed.failed)}")
     if set(replayed.failed) == expected:
@@ -362,7 +364,7 @@ def cmd_probe_breaker(args: argparse.Namespace) -> int:
         result = asyncio.run(probe.run())
         append_event(out, {"ts": _now(), **match.steps_event("breaker", result)})
     finally:
-        _teardown(kubeconfig)
+        _teardown(name, kubeconfig)
     print(f"the breaker stopped by {result.stopped_by} after {len(result.steps)} steps")
     print(f"recording: {out}")
     return 0
