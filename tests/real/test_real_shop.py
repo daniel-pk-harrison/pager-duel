@@ -99,7 +99,9 @@ def test_real_shop_comes_up_healthy(real_shop: None) -> None:
             outer = cast("dict[str, Any]", state.get("state") or {})
             inner = cast("dict[str, Any]", outer.get("waiting") or {})
             reason: str | None = cast("str | None", inner.get("reason"))
-            if state.get("restartCount", 0) > 3 or reason in {"CrashLoopBackOff", "OOMKilled"}:
+            # waiting.reason never carries OOMKilled — that is a terminated reason;
+            # CrashLoopBackOff plus the restart count are the crash-loop signals.
+            if state.get("restartCount", 0) > 3 or reason == "CrashLoopBackOff":
                 crashing.append(
                     f"{pod['metadata']['name']}/{state['name']}: restarts={state.get('restartCount')} reason={reason}"
                 )

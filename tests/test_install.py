@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import yaml
 
+from pager_duel.checks import load_checks
 from pager_duel.referee import FLAGD_SURFACE
 from pager_duel.resources import parse_resource_id, resource_id
 from pager_duel.tools import MONITORING_ENDPOINTS
@@ -65,6 +66,14 @@ def test_oom_workload_is_recorded_with_its_value_and_evidence() -> None:
     assert len(str(oom["evidence"])) > 40
 
 
+def test_the_oom_record_claims_the_limit_the_install_applies() -> None:
+    """values.yaml is what Helm applies; the record feeds match events, so they must not drift."""
+    workload = parse_resource_id(_record()["oomWorkload"]["workload"])[1]
+    values = yaml.safe_load((REAL_DIR / "values.yaml").read_text("utf-8"))
+    applied = values["components"][workload]["resources"]["limits"]["memory"]
+    assert _record()["oomWorkload"]["raisedLimit"] == applied
+
+
 def test_every_monitoring_endpoint_appears_in_the_record() -> None:
     """Neither direction drifts: the record and the server's fixed list must agree exactly."""
     recorded = {(entry["tool"], endpoint) for entry in _record()["monitoring"] for endpoint in entry["endpoints"]}
@@ -98,3 +107,10 @@ def test_inventory_covers_the_secrets_and_the_monitoring_workloads() -> None:
     kinds = {parse_resource_id(entry)[0] for entry in inventory}
     assert "Secret" in kinds, "the inventory must cover Secrets (design section 6)"
     assert {"Deployment", "StatefulSet", "DaemonSet"} <= kinds
+
+
+def test_real_and_standin_checks_share_the_ten_names() -> None:
+    """The same ten check names mapped onto the real routes; a rename in one file fails here, not live."""
+    real = [check.name for check in load_checks(REAL_DIR / "checks.json")]
+    standin = [check.name for check in load_checks(REAL_DIR.parent / "standin" / "checks.json")]
+    assert real == standin
