@@ -1,8 +1,10 @@
 """The CLI surface without a cluster: parsing, defaults and the milestone-1 refusals."""
 
 import socket
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +24,7 @@ def test_match_parses_its_arguments() -> None:
     assert args.break_name == "standin-wrong-port"
     assert args.on_call == "qwen4-35b"
     assert args.keep is True
+    assert args.shop == "standin", "the stand-in-identical claim rests on --shop defaulting to standin"
 
 
 def test_local_model_is_accepted() -> None:
@@ -37,6 +40,121 @@ def test_hosted_model_is_refused_with_a_milestone_three_pointer() -> None:
 def test_a_model_milestone_one_does_not_know_is_refused() -> None:
     with pytest.raises(SystemExit, match="qwen4-35b"):
         cli.require_local_model("gpt-oss-120b")
+
+
+def _noop(*_args: object, **_kwargs: object) -> None:
+    return None
+
+
+def _no_clients(*_args: object, **_kwargs: object) -> tuple[None, None]:
+    return (None, None)
+
+
+def _no_manifests(*_args: object, **_kwargs: object) -> dict[str, object]:
+    return {}
+
+
+def _patch_match_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Patch everything cmd_match touches before play_match, so a test drives the wiring without a cluster."""
+    (tmp_path / "standin-wrong-port.json").write_text("{}")
+    monkeypatch.setattr(cli, "BREAKS_DIR", tmp_path)
+    monkeypatch.setattr(cli.match, "load_break", _noop)
+    monkeypatch.setattr(cli.cluster, "cluster_up", _noop)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _noop)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _noop)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
+    monkeypatch.setattr(cli, "capture", _no_manifests)
+
+
+def test_the_stand_in_match_constructs_no_monitoring_reader(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Without --shop the match plays on the stand-in shop: the stub path, and no MonitoringReaderImpl is built."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+
+    def no_reader(*args: object, **kwargs: object) -> None:
+        pytest.fail("the stand-in path constructed a monitoring reader")
+
+    async def stand_in_match(*args: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.monitoring, "MonitoringReaderImpl", no_reader)
+    monkeypatch.setattr(cli.match, "play_match", stand_in_match)
+    assert cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"]) == 0
+
+
+def test_a_monitoring_cleanup_failure_is_reported_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A reader.stop() that raises (subprocess.TimeoutExpired) becomes an error line; the match's own outcome survives."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    inventory = tmp_path / "inventory.yaml"
+    inventory.write_text("offLimits:\n  - Service/prometheus\n")
+
+    class _StuckReader:
+        def stop(self) -> None:
+            raise subprocess.TimeoutExpired(cmd="kubectl port-forward", timeout=10)
+
+    def stuck_reader(kubeconfig: Path, namespace: str) -> _StuckReader:
+        return _StuckReader()
+
+    async def failing_match(*args: object, **kwargs: object) -> SimpleNamespace:
+        raise ValueError("the match failed on purpose")
+
+    monkeypatch.setattr(cli, "INVENTORY_PATH", inventory)
+    monkeypatch.setattr(cli.install, "install_real", _noop)
+    monkeypatch.setattr(cli.monitoring, "MonitoringReaderImpl", stuck_reader)
+    monkeypatch.setattr(cli.match, "play_match", failing_match)
+    code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--shop", "real", "--keep"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "error: the match failed on purpose" in err
+    assert "error: the monitoring reader did not stop cleanly" in err
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "",
+        "- ConfigMap/flagd-config\n",
+        "other: 1\n",
+        "offLimits: Service/prometheus\n",
+        "offLimits:\n  - 5\n",
+        "offLimits:\n  - no-slash\n",
+    ],
+    ids=["empty", "a-yaml-list", "no-offLimits-key", "offLimits-as-a-string", "a-non-string-entry", "a-bad-identity"],
+)
+def test_a_malformed_inventory_file_is_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, contents: str
+) -> None:
+    """A corrupted inventory is a clean error naming the file and the problem, never a traceback or a silent half-read."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    path = tmp_path / "inventory.yaml"
+    path.write_text(contents)
+
+    async def unexpected_match(*args: object, **kwargs: object) -> SimpleNamespace:
+        raise AssertionError("the match started with a malformed inventory")
+
+    monkeypatch.setattr(cli, "INVENTORY_PATH", path)
+    monkeypatch.setattr(cli.install, "install_real", _noop)
+    monkeypatch.setattr(cli.match, "play_match", unexpected_match)
+    code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--shop", "real", "--keep"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "error:" in err
+    assert str(path) in err
+
+
+def test_the_committed_inventory_passes_the_matches_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The committed real-shop inventory passes the strict validation: the real-path match starts."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+
+    async def stand_in_match(*args: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.install, "install_real", _noop)
+    monkeypatch.setattr(cli.match, "play_match", stand_in_match)
+    code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--shop", "real", "--keep"])
+    assert code == 0
 
 
 def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:

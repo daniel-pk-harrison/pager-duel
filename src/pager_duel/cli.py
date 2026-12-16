@@ -37,8 +37,9 @@ from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
 from pager_duel.models import LocalOpenAIAdapter, Usage
 from pager_duel.recording import append_event, read_events
+from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change, apply_diff, capture
-from pager_duel.tools import Side, make_server
+from pager_duel.tools import MonitoringReader, Side, make_server
 
 LOCAL_MODEL = "qwen4-35b"
 """The one model milestone 1 plays with: the local server's standard Qwen4."""
@@ -214,7 +215,7 @@ def _replica_regressions(admin: kubeclient.KubernetesClient) -> list[str]:
     return []
 
 
-def _real_regressions(admin: kubeclient.KubernetesClient, reader: monitoring.MonitoringReaderImpl) -> list[str]:
+def _real_regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader) -> list[str]:
     """The real shop's regression surface: the replica counts plus the monitoring stack's health."""
     measured = _replica_regressions(admin)
     if not all(reader.health().values()):
@@ -222,9 +223,7 @@ def _real_regressions(admin: kubeclient.KubernetesClient, reader: monitoring.Mon
     return measured
 
 
-def _regressions(
-    admin: kubeclient.KubernetesClient, reader: monitoring.MonitoringReaderImpl | None
-) -> Callable[[], list[str]]:
+def _regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader | None) -> Callable[[], list[str]]:
     """The match's regression measurement: the replica-count stub for the stand-in, health included for the real shop."""
     if reader is None:
         return lambda: _replica_regressions(admin)
@@ -232,9 +231,33 @@ def _regressions(
 
 
 def _real_inventory() -> frozenset[str]:
-    """The real shop's off-limits inventory, as the install wrote it (design section 6)."""
-    parsed = yaml.safe_load(INVENTORY_PATH.read_text(encoding="utf-8"))
-    return frozenset(cast("list[str]", parsed["offLimits"]))
+    """The real shop's off-limits inventory, as the install wrote it (design section 6).
+
+    The file's shape is validated strictly: a hand-edited or corrupted file is a
+    clear error naming the file and the problem, never a half-read inventory. A
+    string `offLimits` would otherwise pass as a set of single characters and
+    quietly stop protecting the off-limits resources.
+    """
+    # A corrupted file is one clear ValueError the match command prints and exits on;
+    # that is why a wrong type here is a ValueError and not a TypeError.
+    parsed: object = yaml.safe_load(INVENTORY_PATH.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{INVENTORY_PATH} does not parse to a mapping")  # noqa: TRY004
+    mapping = cast("dict[str, Any]", parsed)
+    raw_limits = mapping.get("offLimits")
+    if not isinstance(raw_limits, list):
+        raise ValueError(f"{INVENTORY_PATH} has no offLimits list")  # noqa: TRY004
+    entries = cast("list[object]", raw_limits)
+    inventory: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f"{INVENTORY_PATH} offLimits entry is not a string: {entry!r}")  # noqa: TRY004
+        try:
+            parse_resource_id(entry)
+        except ValueError as err:
+            raise ValueError(f"{INVENTORY_PATH} offLimits: {err}") from err
+        inventory.append(entry)
+    return frozenset(inventory)
 
 
 def _now() -> str:
@@ -316,7 +339,9 @@ def cmd_match(args: argparse.Namespace) -> int:
             kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
-        reader = monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
+        reader: MonitoringReader | None = (
+            monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
+        )
         try:
             result = asyncio.run(
                 match.play_match(
@@ -337,7 +362,10 @@ def cmd_match(args: argparse.Namespace) -> int:
             return 1
         finally:
             if reader is not None:
-                reader.stop()
+                try:
+                    reader.stop()
+                except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
+                    print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
     except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
