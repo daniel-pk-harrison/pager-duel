@@ -116,6 +116,38 @@ def test_a_malformed_diff_entry_is_a_located_message(tmp_path: Path, capsys: pyt
     assert "Traceback" not in err
 
 
+def test_a_mixed_recording_with_a_verdict_is_a_located_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A .json recording mixing a non-object event with a verdict event is a located message, never a traceback."""
+    _write(tmp_path, "recordings/bad.json", json.dumps([SCHEMA, [], WON]))
+    assert GATE["main"](tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "recordings/bad.json" in err
+    assert "Traceback" not in err
+
+
+def test_an_unreadable_recording_is_a_located_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording whose file cannot be read is reported with its place, not an uncaught OSError."""
+    path = _write(tmp_path, "recordings/blocked.jsonl", _jsonl(SCHEMA, WON))
+    original = Path.read_text
+
+    def fail_for_this_file(
+        self: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None
+    ) -> str:
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return original(self, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "read_text", fail_for_this_file)
+    assert GATE["main"](tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "recordings/blocked.jsonl" in err
+    assert "Traceback" not in err
+
+
 def test_a_milestone_pointing_at_a_verdict_less_recording_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

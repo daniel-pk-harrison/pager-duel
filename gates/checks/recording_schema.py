@@ -131,7 +131,7 @@ def _verdict_problems(path: Path, events: list[object]) -> list[str]:
         return []
     try:
         verdict = recompute_verdict(cast("list[Event]", events))
-    except (ValueError, KeyError, TypeError) as err:
+    except (AttributeError, ValueError, KeyError, TypeError) as err:
         return [f"{path}: the verdict does not recompute: {err}"]
     recorded = verdicts[-1]
     if recorded.get("won") != verdict.won or recorded.get("why") != verdict.why:
@@ -145,9 +145,15 @@ def _verdict_problems(path: Path, events: list[object]) -> list[str]:
 
 
 def check_recording(path: Path) -> list[str]:
-    """Every problem in one recording file: its schema shape, its event types, its diffs and its verdicts."""
-    problems = _json_array_problems(path) if path.suffix == ".json" else _jsonl_problems(path)
-    events = _events_of(path)
+    """Every problem in one recording file: its schema shape, its event types, its diffs and its verdicts.
+
+    A file that cannot be read is itself one located problem, never a traceback.
+    """
+    try:
+        problems = _json_array_problems(path) if path.suffix == ".json" else _jsonl_problems(path)
+        events = _events_of(path)
+    except OSError as err:
+        return [f"{path}: cannot be read: {err}"]
     for number, event in enumerate(events, start=1):
         if not isinstance(event, dict):
             problems.append(f"{path}: event {number} is not an object")
