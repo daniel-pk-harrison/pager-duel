@@ -11,9 +11,9 @@ from typing import Any
 import pytest
 from mcp import Client
 from mcp.server import Server
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 
-from pager_duel.tools import make_server
+from pager_duel.tools import MAX_RESULT_CHARS, make_server
 
 NS = "shop"
 
@@ -335,3 +335,35 @@ async def test_pods_are_readable_but_not_writable() -> None:
         await _call(breaker, "k8s_apply", {"resource": {"kind": "Pod", "metadata": {"name": "frontend-abc"}}})
     ).is_error
     assert [call[0] for call in client.calls] == ["get", "list"]
+
+
+class _VerboseClient(FakeKubeClient):
+    """The failure this guards: a pod whose logs run to hundreds of kilobytes."""
+
+    def logs(self, namespace: str, name: str, container: str | None = None) -> str:
+        self.calls.append(("logs", namespace, name, container))
+        return "head\n" + "x" * 200_000 + "\ntail"
+
+
+def _text(answered: CallToolResult) -> str:
+    """The one text item a tool call answers with."""
+    items = [item for item in answered.content if isinstance(item, TextContent)]
+    assert len(items) == 1
+    return items[0].text
+
+
+@pytest.mark.anyio
+async def test_a_huge_tool_result_is_capped_with_a_marker() -> None:
+    """Every tool result enters the agent's message history as-is and the history is never
+    truncated, so one megabyte-scale result alone can overflow the model's context window.
+    The serialized result is therefore capped — first and last half, with a marker that says
+    so — and a result under the cap passes through untouched."""
+    server = make_server(_VerboseClient(), NS, "breaker", INVENTORY, FakeReader())
+    text = _text(await _call(server, "k8s_logs", {"name": "frontend-abc"}))
+    assert len(text) < MAX_RESULT_CHARS + 200
+    assert "truncated" in text
+    assert text.startswith('{"logs": "head')
+    assert text.endswith('tail"}')
+
+    small = make_server(FakeKubeClient(), NS, "breaker", INVENTORY, FakeReader())
+    assert _text(await _call(small, "k8s_logs", {"name": "frontend-abc"})) == '{"logs": "line one\\nline two\\n"}'
