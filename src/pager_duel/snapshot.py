@@ -12,13 +12,18 @@ JSON has no tuples: a (old, new) pair round-trips as a two-element list. The
 diffs this module produces hold tuples; apply_diff and invert_diff accept
 either shape through _pair, the single place the normalization lives.
 
+None in a pair means "absent", never "null": capture strips every null from
+what it reads, and apply_diff deletes a dict key or truncates a list when a
+Change's new value is None. Kubernetes specs carry no meaningful nulls, so
+the two readings never collide.
+
 Standard library only. The Kubernetes client is injected through Client; the
 real one is wired in Task 10 behind a thin adapter.
 """
 
 import copy
 from collections.abc import Sequence
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 type Value = dict[str, "Value"] | list["Value"] | str | int | float | bool | None
 type ResourceState = dict[str, Any]
@@ -81,8 +86,9 @@ def apply_diff(client: Client, namespace: str, changes: list[Change]) -> None:
     """Apply Changes to the live namespace in kind/name order.
 
     A create builds the resource from its fields; an update reads the current
-    resource, sets each field to its new value and writes it back. An update
-    of a resource that does not exist is refused, not skipped.
+    resource, sets each field to its new value and writes it back. A field
+    whose new value is None deletes its dict key or truncates its list. A
+    resource that does not exist is refused for update and delete, not skipped.
     """
     for change in sorted(changes, key=_sort_key):
         kind = change["kind"]
@@ -91,16 +97,26 @@ def apply_diff(client: Client, namespace: str, changes: list[Change]) -> None:
         if op == "create":
             resource: ResourceState = {"metadata": {"name": name}}
             for path, pair in change["fields"].items():
-                _set_path(resource, path, _pair(pair)[1])
+                new = _pair(pair)[1]
+                if new is None:
+                    _del_path(resource, path)
+                else:
+                    _set_path(resource, path, new)
             client.apply(kind, namespace, resource)
         elif op == "update":
             current = client.get(kind, namespace, name)
             if current is None:
                 raise ValueError(f"cannot update {kind}/{name}: it does not exist in {namespace}")
             for path, pair in change["fields"].items():
-                _set_path(current, path, _pair(pair)[1])
+                new = _pair(pair)[1]
+                if new is None:
+                    _del_path(current, path)
+                else:
+                    _set_path(current, path, new)
             client.apply(kind, namespace, current)
         elif op == "delete":
+            if client.get(kind, namespace, name) is None:
+                raise ValueError(f"cannot delete {kind}/{name}: it does not exist in {namespace}")
             client.delete(kind, namespace, name)
         else:
             raise ValueError(f"unknown op {op!r} on {kind}/{name}")
@@ -132,13 +148,27 @@ def invert_diff(changes: list[Change]) -> list[Change]:
 
 
 def _strip_noise(resource: ResourceState) -> ResourceState:
-    """A deep copy with the metadata noise and the status removed."""
+    """A deep copy with the metadata noise, the status and every null removed."""
     state = copy.deepcopy(resource)
     state.pop("status", None)
     metadata = state["metadata"]
     for key in NOISE_METADATA:
         metadata.pop(key, None)
-    return state
+    return cast(ResourceState, _without_nulls(state))
+
+
+def _without_nulls(value: Value) -> Value:
+    """The value with every None dropped: null dict values and null list items.
+
+    Kubernetes specs carry no meaningful nulls, so a snapshot never holds one
+    and None in a Change pair can only mean "absent" — which is what
+    apply_diff acts on.
+    """
+    if isinstance(value, dict):
+        return {key: _without_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_nulls(item) for item in value if item is not None]
+    return value
 
 
 def _split(key: str) -> tuple[str, str]:
@@ -169,8 +199,54 @@ def _pair(value: Sequence[Value]) -> tuple[Value, Value]:
 
 
 def _join(path: str, part: str | int) -> str:
-    """One more segment on a dotted field path."""
-    return f"{path}.{part}" if path else str(part)
+    """One more segment on a dotted field path, escaped so it decodes back to the same key.
+
+    A list index is the bare number; a dict key gets its backslashes, dots and
+    quotes escaped, and an all-digit key is wrapped in double quotes so it can
+    never be mistaken for a list index when the path is rebuilt.
+    """
+    segment = str(part) if isinstance(part, int) else _escape(part)
+    return f"{path}.{segment}" if path else segment
+
+
+def _escape(key: str) -> str:
+    """One dict key as a path segment: escape the specials, quote an all-digit key."""
+    escaped = key.replace("\\", "\\\\").replace(".", "\\.").replace('"', '\\"')
+    return f'"{escaped}"' if escaped.isdigit() else escaped
+
+
+def _unescape(segment: str) -> str:
+    """One path segment back to its dict key; a quoted segment is all digits, kept as-is."""
+    if len(segment) >= 2 and segment.startswith('"') and segment.endswith('"'):
+        return segment[1:-1]
+    out: list[str] = []
+    escaped = False
+    for char in segment:
+        if escaped:
+            out.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _split_first(path: str) -> tuple[str, str]:
+    """A field path split at its first unescaped dot; the remainder keeps its escaping."""
+    head: list[str] = []
+    index = 0
+    while index < len(path):
+        char = path[index]
+        if char == "\\":
+            head.append(path[index : index + 2])
+            index += 2
+            continue
+        if char == ".":
+            return "".join(head), path[index + 1 :]
+        head.append(char)
+        index += 1
+    return "".join(head), ""
 
 
 def _diff_value(path: str, old: Value, new: Value, fields: list[tuple[str, Value, Value]]) -> None:
@@ -222,37 +298,74 @@ def _collect_leaves(path: str, value: Value, leaves: list[tuple[str, Value]]) ->
 
 
 def _container_for(segment: str) -> Value:
-    """The container a missing path segment needs: a list for a numeric segment, a dict otherwise."""
+    """The container a missing path segment needs: a list for a bare numeric segment, a dict otherwise."""
     return [] if segment.isdigit() else {}
 
 
-def _set_path(container: Value, path: str, value: Value) -> None:
-    """Set a dotted path; numeric segments index (and grow) lists, the rest are dict keys.
+def _index_for(segment: str, path: str) -> int:
+    """A list index segment; a quoted or non-numeric segment is not an index."""
+    if segment.startswith('"') or not segment.isdigit():
+        raise ValueError(f"cannot apply {path!r}: {segment!r} is not a list index")
+    return int(segment)
 
-    Missing intermediates are created, so a create Change carries the whole
-    resource shape it needs.
+
+def _set_path(container: Value, path: str, value: Value) -> None:
+    """Set a field path; missing intermediates are created, so a create Change carries the shape.
+
+    Segments decode first: a quoted segment is a dict key, a bare numeric one
+    a list index, so a ConfigMap data key of "8080" is never a list.
     """
-    part, _, rest = path.partition(".")
+    part, rest = _split_first(path)
     if isinstance(container, list):
-        index = int(part)
+        index = _index_for(part, path)
         while len(container) <= index:
             container.append(None)
         if rest:
             child = container[index]
             if not isinstance(child, (dict, list)):
-                child = _container_for(rest.split(".")[0])
+                child = _container_for(_split_first(rest)[0])
                 container[index] = child
             _set_path(child, rest, value)
         else:
             container[index] = value
     elif isinstance(container, dict):
+        key = _unescape(part)
         if rest:
-            child = container.get(part)
+            child = container.get(key)
             if not isinstance(child, (dict, list)):
-                child = _container_for(rest.split(".")[0])
-                container[part] = child
+                child = _container_for(_split_first(rest)[0])
+                container[key] = child
             _set_path(child, rest, value)
         else:
-            container[part] = value
+            container[key] = value
     else:
         raise TypeError(f"cannot set {path!r}: expected a dict or list, got {type(container).__name__}")
+
+
+def _del_path(container: Value, path: str) -> None:
+    """Delete a field path: a dict key is removed, a list item is cut from its index.
+
+    A path that continues past a list index descends into that element.
+    Truncation, not single-item removal, is what makes a shrunken list
+    round-trip: net_diff emits one delete per index past the new length in
+    sorted order, the first cut lands the list on its new length and the rest
+    find nothing left to cut.
+    """
+    part, rest = _split_first(path)
+    if isinstance(container, list):
+        index = _index_for(part, path)
+        if rest:
+            if index < len(container):
+                _del_path(container[index], rest)
+            return
+        del container[index:]
+        return
+    if not isinstance(container, dict):
+        raise TypeError(f"cannot delete {path!r}: expected a dict or list, got {type(container).__name__}")
+    key = _unescape(part)
+    if rest:
+        child = container.get(key)
+        if child is not None:
+            _del_path(child, rest)
+    else:
+        container.pop(key, None)

@@ -236,6 +236,147 @@ def test_update_of_a_missing_resource_is_refused() -> None:
         apply_diff(client, NAMESPACE, [change])
 
 
+def test_dotted_annotation_key_round_trips() -> None:
+    annotated = config_map("flags", "off")
+    annotated["metadata"]["annotations"] = {"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+    annotated["metadata"]["labels"] = {"app.kubernetes.io/name": "shop"}
+
+    changes = net_diff(
+        capture(FakeClient({"ConfigMap": {}}), NAMESPACE),
+        capture(FakeClient({"ConfigMap": {"flags": annotated}}), NAMESPACE),
+    )
+    replayed = FakeClient({"ConfigMap": {}})
+    apply_diff(replayed, NAMESPACE, changes)
+
+    assert capture(replayed, NAMESPACE) == capture(FakeClient({"ConfigMap": {"flags": annotated}}), NAMESPACE)
+
+
+def test_dotted_annotation_key_update_round_trips() -> None:
+    first = config_map("flags", "off")
+    first["metadata"]["annotations"] = {"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+    second = config_map("flags", "off")
+    second["metadata"]["annotations"] = {"kubectl.kubernetes.io/last-applied-configuration": '{"x": 1}'}
+
+    changes = net_diff(
+        capture(FakeClient({"ConfigMap": {"flags": first}}), NAMESPACE),
+        capture(FakeClient({"ConfigMap": {"flags": second}}), NAMESPACE),
+    )
+    client = FakeClient({"ConfigMap": {"flags": first}})
+    apply_diff(client, NAMESPACE, changes)
+
+    state = client.get("ConfigMap", NAMESPACE, "flags")
+    assert state is not None
+    assert state["metadata"]["annotations"] == {"kubectl.kubernetes.io/last-applied-configuration": '{"x": 1}'}
+
+
+def test_numeric_data_keys_round_trip() -> None:
+    numeric = config_map("ports", "off")
+    numeric["data"] = {"0": "zero", "8080": "port"}
+
+    changes = net_diff(
+        capture(FakeClient({"ConfigMap": {}}), NAMESPACE),
+        capture(FakeClient({"ConfigMap": {"ports": numeric}}), NAMESPACE),
+    )
+    replayed = FakeClient({"ConfigMap": {}})
+    apply_diff(replayed, NAMESPACE, changes)
+
+    resource = replayed.get("ConfigMap", NAMESPACE, "ports")
+    assert resource is not None
+    assert resource["data"] == {"0": "zero", "8080": "port"}
+
+
+def test_removed_key_is_deleted_not_nulled() -> None:
+    before = config_map("flags", "off")
+    before["data"]["extra"] = "keepme"
+    after = config_map("flags", "off")
+
+    changes = net_diff(
+        capture(FakeClient({"ConfigMap": {"flags": before}}), NAMESPACE),
+        capture(FakeClient({"ConfigMap": {"flags": after}}), NAMESPACE),
+    )
+    client = FakeClient({"ConfigMap": {"flags": before}})
+    apply_diff(client, NAMESPACE, changes)
+
+    resource = client.get("ConfigMap", NAMESPACE, "flags")
+    assert resource is not None
+    assert resource["data"] == {"mode": "off"}
+
+
+def test_shrunk_list_is_truncated_not_nulled() -> None:
+    one_env = deployment("frontend", "false")
+    one_env["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": "A", "value": "1"}]
+    two_env = deployment("frontend", "false")
+    two_env["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": "A", "value": "1"},
+        {"name": "B", "value": "2"},
+    ]
+    four_env = deployment("frontend", "false")
+    four_env["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": "A", "value": "1"},
+        {"name": "B", "value": "2"},
+        {"name": "C", "value": "3"},
+        {"name": "D", "value": "4"},
+    ]
+
+    for before in (two_env, four_env):
+        changes = net_diff(
+            capture(FakeClient({"Deployment": {"frontend": before}}), NAMESPACE),
+            capture(FakeClient({"Deployment": {"frontend": one_env}}), NAMESPACE),
+        )
+        client = FakeClient({"Deployment": {"frontend": before}})
+        apply_diff(client, NAMESPACE, changes)
+
+        resource = client.get("Deployment", NAMESPACE, "frontend")
+        assert resource is not None
+        env = resource["spec"]["template"]["spec"]["containers"][0]["env"]
+        assert env == [{"name": "A", "value": "1"}]
+
+
+def test_added_key_inverted_restores_absence() -> None:
+    before = config_map("flags", "off")
+    after = config_map("flags", "off")
+    after["data"]["junk"] = "extra"
+
+    before_snapshot = capture(FakeClient({"ConfigMap": {"flags": before}}), NAMESPACE)
+    after_snapshot = capture(FakeClient({"ConfigMap": {"flags": after}}), NAMESPACE)
+
+    client = FakeClient({"ConfigMap": {"flags": after}})
+    apply_diff(client, NAMESPACE, invert_diff(net_diff(before_snapshot, after_snapshot)))
+
+    state = client.get("ConfigMap", NAMESPACE, "flags")
+    assert state is not None
+    assert "junk" not in state["data"]
+    assert net_diff(capture(client, NAMESPACE), before_snapshot) == []
+
+
+def test_delete_of_a_missing_resource_is_refused() -> None:
+    change: dict[str, Any] = {"op": "delete", "kind": "ConfigMap", "name": "ghost", "fields": {}}
+
+    with pytest.raises(ValueError, match="ConfigMap/ghost"):
+        apply_diff(FakeClient({"ConfigMap": {}}), NAMESPACE, [change])
+
+
+def test_capture_strips_null_values() -> None:
+    resource = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "flags", "namespace": NAMESPACE},
+        "data": {"mode": "off", "absent": None},
+        "immutable": None,
+    }
+
+    snapshot = capture(FakeClient({"ConfigMap": {"flags": resource}}), NAMESPACE)
+
+    assert snapshot == {
+        "ConfigMap/flags": {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "flags", "namespace": NAMESPACE},
+            "data": {"mode": "off"},
+        }
+    }
+
+
 def test_capture_lists_only_the_four_kinds() -> None:
     client = FakeClient(
         {
