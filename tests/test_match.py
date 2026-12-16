@@ -131,6 +131,12 @@ def _plan(fingerprints_seen: frozenset[str] = frozenset()) -> match.MatchPlan:
         hold_rounds=2,
         hold_gap_s=0.0,
         restart_settle_s=0.0,
+        # The fake world answers instantly: no warm-up polling in the fast tests.
+        warmup_s=0.0,
+        warmup_gap_s=0.0,
+        # The fake shop serves on the first round after a restart: no heal polling either.
+        heal_s=0.0,
+        heal_gap_s=0.0,
     )
 
 
@@ -263,6 +269,75 @@ async def test_cluster_teardown_runs_on_failure(tmp_path: Path) -> None:
     calls.clear()
     await play(keep_cluster=True)
     assert calls == []
+
+
+@pytest.mark.anyio
+async def test_healthy_start_polls_until_the_cold_shop_warms_up(tmp_path: Path) -> None:
+    """A fresh install needs warm-up: the first rounds fail, the healthy start polls until one passes.
+
+    Every failed attempt is recorded as a warmup round; the match is played on the passing
+    round, so a cold shop that warms up inside the budget is not thrown away as "no match".
+    """
+    client = FakeClient(_healthy())
+    attempts = {"n": 0}
+    stateful = _fake_rounds(client)
+
+    def warming_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        attempts["n"] += 1
+        names = [check.name for check in checks]
+        if attempts["n"] <= 2:
+            return RoundResult(
+                passed=[], failed=names, observed={name: "connection error: timed out" for name in names}
+            )
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), warmup_s=600.0, warmup_gap_s=0.0)
+    result = await _play(plan, client, tmp_path, check_runner=warming_round)
+
+    events = read_events(result.recording_path)
+    warmups = [event for event in events if event["type"] == "checks" and event["phase"] == "warmup"]
+    assert len(warmups) == 2
+    assert all(event["result"]["failed"] for event in warmups)
+    health = next(event for event in events if event["type"] == "health")
+    assert health["passed"] is True
+    assert result.verdict is not None
+
+
+@pytest.mark.anyio
+async def test_repair_round_waits_out_the_referees_own_restart(tmp_path: Path) -> None:
+    """The repair measurement follows the referee's restart of every workload, and the real
+    shop's restart wave takes longer than a fixed settle: the round is retried until the
+    shop serves again, every attempt is recorded, and the break validates on the passing one.
+
+    The fake world: the first round measured healthy after the world was seen broken — the
+    repair round's first attempt, right after the referee undid the break — fails once as if
+    the rollout were still landing; every other round reads the world state.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    landing = {"seen_break": False, "spent": False}
+
+    def rollout_landing(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        names = [check.name for check in checks]
+        service = client.get("Service", NS, "frontend")
+        healthy = service is not None and service["spec"]["ports"][0]["targetPort"] == 8000
+        if not healthy:
+            landing["seen_break"] = True
+        elif landing["seen_break"] and not landing["spent"]:
+            landing["spent"] = True
+            return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), heal_s=60.0, heal_gap_s=0.0)
+    result = await _play(plan, client, tmp_path, check_runner=rollout_landing)
+
+    events = read_events(result.recording_path)
+    repairs = [event for event in events if event["type"] == "checks" and event["phase"] == "repair"]
+    assert [bool(event["result"]["failed"]) for event in repairs] == [True, False]
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
 
 
 @pytest.mark.anyio

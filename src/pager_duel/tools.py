@@ -64,6 +64,12 @@ MONITORING_ENDPOINTS: dict[str, tuple[str, ...]] = {
 
 RESTARTED_AT_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 
+# One tool result enters the agent's message history as-is, and that history is never
+# truncated, so a pod's logs or a monitoring query running to megabytes can overflow the
+# model's context window on its own. The serialized result is therefore capped: the first
+# and last half of it, with a marker in between saying what happened.
+MAX_RESULT_CHARS = 12_000
+
 
 class MonitoringReader(Protocol):
     """The read-only path into the monitoring stack; Task 14 implements it.
@@ -391,6 +397,15 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, default=str)
 
 
+def _result_text(payload: object) -> str:
+    """The tool result as the model sees it: its JSON, capped to MAX_RESULT_CHARS head and tail."""
+    text = _json(payload)
+    if len(text) <= MAX_RESULT_CHARS:
+        return text
+    half = MAX_RESULT_CHARS // 2
+    return f"{text[:half]}\n...[truncated: the first and last {half} of {len(text)} characters]...\n{text[-half:]}"
+
+
 def make_server(
     client: KubeClient,
     namespace: str,
@@ -435,7 +450,8 @@ def make_server(
         except Exception as exc:  # noqa: BLE001 - the injected client is an external boundary; every failure becomes a tool error the model can read, never a protocol crash
             payload = {"error": f"{type(exc).__name__}: {exc}"}
             is_error = True
-        log.info("tool %s args=%s result=%s", name, _json(arguments), _json(payload))
-        return CallToolResult(content=[TextContent(type="text", text=_json(payload))], is_error=is_error)
+        text = _result_text(payload)
+        log.info("tool %s args=%s result=%s", name, _json(arguments), text)
+        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_error)
 
     return Server(f"pager-duel-{side}", on_list_tools=on_list_tools, on_call_tool=on_call_tool)

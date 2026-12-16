@@ -10,6 +10,7 @@ arrays of Changes `load_break` returns unconverted.
 import asyncio
 import json
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -75,6 +76,10 @@ class MatchPlan:
     oncall_max_steps: int = 60
     wall_clock_s: float = 1200.0
     no_action_s: float = 1200.0
+    warmup_s: float = 600.0
+    warmup_gap_s: float = 2.0
+    heal_s: float = 180.0
+    heal_gap_s: float = 5.0
     hold_rounds: int = 3
     hold_gap_s: float = 15.0
     check_deadline_s: float = CHECK_ROUND_DEADLINE_S
@@ -211,6 +216,26 @@ class _World:
         self.emit({"type": "checks", "phase": phase, "round": number, "result": _round_result(result)})
         return result
 
+    async def settled_round(self, phase: str) -> RoundResult:
+        """A measurement round that follows the referee's own restart of the shop's workloads.
+
+        The restart wave must land before the round means anything: the real shop's
+        workloads carry no readiness probes, a pod is Ready while its app is still
+        binding its port, and a fixed settle then measures mid-rollout. The round is
+        therefore retried until the shop serves again or the bounded `heal_s` wait
+        runs out; every attempt is recorded under the phase, and the last one is the
+        round that decides. A shop that never serves again fails the round honestly.
+        """
+        deadline = time.monotonic() + self.plan.heal_s
+        attempt = 0
+        while True:
+            attempt += 1
+            result = self.check()
+            self.emit({"type": "checks", "phase": phase, "round": attempt, "result": _round_result(result)})
+            if not result.failed or time.monotonic() >= deadline:
+                return result
+            await asyncio.sleep(self.plan.heal_gap_s)
+
     def restart_workloads(self) -> None:
         """Restart every Deployment off the inventory, the referee's own repair action."""
         stamp = datetime.now(UTC).isoformat()
@@ -293,14 +318,28 @@ async def play_match(
                     "oncall_max_steps": plan.oncall_max_steps,
                     "wall_clock_s": plan.wall_clock_s,
                     "no_action_s": plan.no_action_s,
+                    "warmup_s": plan.warmup_s,
+                    "warmup_gap_s": plan.warmup_gap_s,
+                    "heal_s": plan.heal_s,
+                    "heal_gap_s": plan.heal_gap_s,
                     "hold_rounds": plan.hold_rounds,
                     "hold_gap_s": plan.hold_gap_s,
                 },
             }
         )
 
-        # 1. Healthy start: if the shop is not healthy there is no match.
+        # 1. Healthy start: a fresh install needs warm-up — the shop's own live tests
+        # poll up to 600 s for the first clean round — so the start polls until a full
+        # round passes or the budget runs out, recording every failed attempt. If no
+        # round passes inside the budget, there is no match.
         healthy = world.check()
+        attempts = 0
+        deadline = time.monotonic() + plan.warmup_s
+        while healthy.failed and time.monotonic() < deadline:
+            attempts += 1
+            world.emit({"type": "checks", "phase": "warmup", "round": attempts, "result": _round_result(healthy)})
+            await asyncio.sleep(plan.warmup_gap_s)
+            healthy = world.check()
         world.emit({"type": "health", "passed": not healthy.failed, "result": _round_result(healthy)})
         if healthy.failed:
             return MatchResult(None, None, recording)
@@ -318,7 +357,7 @@ async def play_match(
 
         # 3. Validate: the repair proof, then the replay, which leaves the break live for the page.
         await world.undo(diff)
-        repair = world.round("repair")
+        repair = await world.settled_round("repair")
         apply_diff(admin, plan.namespace, diff)
         replay = world.round("replay")
         # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
@@ -345,7 +384,7 @@ async def play_match(
             if repeats:
                 world.emit({"type": "verdict", "inputs": {"repeat": True}, "won": False, "why": REPEAT_WHY})
             await world.reset(diff)
-            reset = world.round("reset")
+            reset = await world.settled_round("reset")
             if reset.failed:
                 raise MatchError(f"the shop did not return to healthy after the failed break: {reset.failed}")
             return MatchResult(validation, outcome, recording)
@@ -367,7 +406,7 @@ async def play_match(
                 break
         world.restart_workloads()
         await asyncio.sleep(plan.restart_settle_s)
-        restarted = world.round("post-restart")
+        restarted = await world.settled_round("post-restart")
         measured = regressions() if regressions is not None else []
         verdict = judge(hold, not restarted.failed, measured)
         world.emit(
@@ -381,7 +420,7 @@ async def play_match(
 
         # 7. Reset: the shop returns to healthy, proven by the customer checks.
         await world.reset(diff)
-        reset = world.round("reset")
+        reset = await world.settled_round("reset")
         if reset.failed:
             raise MatchError(f"the shop did not return to healthy after the match: {reset.failed}")
         return MatchResult(validation, verdict, recording)
