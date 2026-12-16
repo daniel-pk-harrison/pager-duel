@@ -14,3 +14,4 @@ site/dist/
 .superpowers/
 .claude/settings.local.json
 .env*
+shop/standin/standin-catalog.db

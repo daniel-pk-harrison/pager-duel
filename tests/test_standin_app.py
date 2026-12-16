@@ -2,8 +2,10 @@
 
 import http.client
 import json
+import os
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -179,6 +181,46 @@ def test_checks_json_holds_the_ten_pinned_checks() -> None:
     for check in checks:
         assert set(check) == {"name", "method", "path", "body", "expect"}
         assert set(check["expect"]) == {"status", "contains", "json_path"}
+
+
+def test_missing_role_fails_fast() -> None:
+    env = {key: value for key, value in os.environ.items() if key != "STANDIN_ROLE"}
+    env["STANDIN_PORT"] = "0"
+    try:
+        result = subprocess.run(
+            [sys.executable, str(SHOP_DIR / "server.py")],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the server started with no STANDIN_ROLE; it must fail fast instead of defaulting to frontend")
+    assert result.returncode != 0
+    assert "STANDIN_ROLE" in result.stderr
+
+
+def test_malformed_backend_url_fails_fast() -> None:
+    env = {
+        **{key: value for key, value in os.environ.items() if key != "STANDIN_BACKEND_URL"},
+        "STANDIN_ROLE": "frontend",
+        "STANDIN_BACKEND_URL": "not a url",
+        "STANDIN_PORT": "0",
+    }
+    try:
+        result = subprocess.run(
+            [sys.executable, str(SHOP_DIR / "server.py")],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the server started with a malformed STANDIN_BACKEND_URL; it must fail fast")
+    assert result.returncode != 0
+    assert "STANDIN_BACKEND_URL" in result.stderr
 
 
 def test_all_ten_checks_pass_against_the_app(image: None) -> None:

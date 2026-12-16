@@ -23,13 +23,23 @@ from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 
-ROLE = os.environ.get("STANDIN_ROLE", "frontend")
+ROLE = os.environ.get("STANDIN_ROLE", "")
 PORT = int(os.environ.get("STANDIN_PORT", "8000"))
 BACKEND_URL = os.environ.get("STANDIN_BACKEND_URL", "http://127.0.0.1:8000")
-_BACKEND = urlsplit(BACKEND_URL)
 DB_PATH = os.environ.get("STANDIN_DB_PATH", str(HERE / "standin-catalog.db"))
 CATALOG_PATH = Path(os.environ.get("STANDIN_CATALOG", str(HERE / "catalog.json")))
 FAIL_CHECKOUT = os.environ.get("STANDIN_FAIL_CHECKOUT", "false").lower() == "true"
+
+
+def _backend_target() -> tuple[str, int]:
+    """The backend host and port, or a clear crash: a malformed URL must not wait for the first request."""
+    parts = urlsplit(BACKEND_URL)
+    if parts.hostname is None or parts.port is None:
+        raise SystemExit(f"STANDIN_BACKEND_URL must be an http:// URL with a host and port, got {BACKEND_URL!r}")
+    return parts.hostname, parts.port
+
+
+_BACKEND_HOST, _BACKEND_PORT = _backend_target()
 
 type Product = dict[str, Any]
 
@@ -69,7 +79,7 @@ def _read_products() -> list[Product]:
 def _fetch_catalog() -> list[Product] | None:
     """The catalog from the backend, or None when the backend is unreachable."""
     try:
-        connection = http.client.HTTPConnection(_BACKEND.hostname, _BACKEND.port, timeout=5)
+        connection = http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=5)
         try:
             connection.request("GET", "/api/catalog")
             response = connection.getresponse()
@@ -207,13 +217,13 @@ class FrontendHandler(_Handler):
 
 
 def main() -> None:
+    if ROLE not in ("frontend", "backend"):
+        raise SystemExit(f"STANDIN_ROLE must be frontend or backend, got {ROLE!r}")
     if ROLE == "backend":
         _seed_database()
         handler: type[BaseHTTPRequestHandler] = BackendHandler
-    elif ROLE == "frontend":
-        handler = FrontendHandler
     else:
-        raise SystemExit(f"STANDIN_ROLE must be frontend or backend, got {ROLE!r}")
+        handler = FrontendHandler
     print(f"standin {ROLE} listening on port {PORT}", flush=True)
     # In a container: bind all interfaces; the host publishes loopback ports only.
     ThreadingHTTPServer(("0.0.0.0", PORT), handler).serve_forever()  # noqa: S104
