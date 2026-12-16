@@ -190,8 +190,11 @@ async def test_every_call_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     client = FakeKubeClient()
     reader = FakeReader()
     breaker = make_server(client, NS, "breaker", INVENTORY, reader)
+    oncall = make_server(client, NS, "oncall", INVENTORY, reader, clock=_fixed_clock)
     await _call(breaker, "k8s_get", {"kind": "Deployment", "name": "frontend"})
     await _call(breaker, "k8s_get", {"kind": "Secret", "name": "shop-token"})
+    await _call(oncall, "k8s_exec", {})
+    await _call(oncall, "metric_query", {"query": "/api/v1/query?query=up"})
     messages = [record.getMessage() for record in caplog.records]
     # The allowed call: one record carries its input (kind, name) and its output (the resource, with the namespace the input never stated).
     assert any(
@@ -200,6 +203,9 @@ async def test_every_call_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     )
     # The refused call: its input and the refusal are both on the record.
     assert any("k8s_get" in m and '"kind": "Secret"' in m and "refused" in m for m in messages)
+    # A tool name the side does not hold, and a monitoring call, are logged like every other call.
+    assert any("k8s_exec" in m and "refused" in m for m in messages)
+    assert any("metric_query" in m and "series" in m for m in messages)
 
 
 @pytest.mark.anyio
@@ -257,3 +263,75 @@ async def test_shop_workloads_not_on_the_inventory_stay_writable() -> None:
     assert ("patch", "Service", NS, "frontend", {"spec": {"ports": []}}) in client.calls
     assert ("delete", "ConfigMap", NS, "catalog") in client.calls
     assert ("patch", "Deployment", NS, "frontend", {"spec": {"replicas": 2}}) in client.calls
+
+
+@pytest.mark.anyio
+async def test_resource_names_are_dns_subdomains() -> None:
+    """Names reach the client verbatim, so they must be Kubernetes names — never paths, never injected text."""
+    client = FakeKubeClient()
+    reader = FakeReader()
+    breaker = make_server(client, NS, "breaker", INVENTORY, reader)
+    for name in ("frontend/../etc", "a\nb", "Upper", "frontend ", "-lead", "trail-", ""):
+        result = await _call(breaker, "k8s_patch", {"kind": "Deployment", "name": name, "patch": {}})
+        assert result.is_error, name
+    result = await _call(breaker, "k8s_logs", {"name": "frontend/../etc"})
+    assert result.is_error
+    result = await _call(breaker, "k8s_apply", {"resource": {"kind": "ConfigMap", "metadata": {"name": "a b"}}})
+    assert result.is_error
+    # Optional arguments are type-checked like required ones.
+    result = await _call(breaker, "k8s_logs", {"name": "frontend", "container": {"a": 1}})
+    assert result.is_error
+    result = await _call(breaker, "k8s_events", {"name": 5})
+    assert result.is_error
+    result = await _call(breaker, "k8s_events", {"name": "a b"})
+    assert result.is_error
+    # The optional name, absent, is still allowed; a valid name still goes through.
+    assert not (await _call(breaker, "k8s_events", {})).is_error
+    assert not (await _call(breaker, "k8s_logs", {"name": "frontend-abc"})).is_error
+    assert [call[0] for call in client.calls] == ["events", "logs"]
+
+
+@pytest.mark.anyio
+async def test_patches_cannot_move_a_resource() -> None:
+    client = FakeKubeClient()
+    reader = FakeReader()
+    breaker = make_server(client, NS, "breaker", INVENTORY, reader)
+    result = await _call(
+        breaker, "k8s_patch", {"kind": "Deployment", "name": "frontend", "patch": {"metadata": {"namespace": "other"}}}
+    )
+    assert result.is_error
+    result = await _call(
+        breaker, "k8s_patch", {"kind": "Deployment", "name": "frontend", "patch": {"metadata": {"name": "other"}}}
+    )
+    assert result.is_error
+    # A patch under spec.template.metadata is a restart stamp, not a move, and stays allowed.
+    assert not (
+        await _call(
+            breaker,
+            "k8s_patch",
+            {
+                "kind": "Deployment",
+                "name": "frontend",
+                "patch": {"spec": {"template": {"metadata": {"annotations": {}}}}},
+            },
+        )
+    ).is_error
+    assert client.calls == [
+        ("patch", "Deployment", NS, "frontend", {"spec": {"template": {"metadata": {"annotations": {}}}}})
+    ]
+
+
+@pytest.mark.anyio
+async def test_pods_are_readable_but_not_writable() -> None:
+    """Pod names are generated, so the install-time inventory cannot cover them and the referee's diff never sees a Pod."""
+    client = FakeKubeClient()
+    reader = FakeReader()
+    breaker = make_server(client, NS, "breaker", INVENTORY, reader)
+    assert not (await _call(breaker, "k8s_get", {"kind": "Pod", "name": "frontend-abc"})).is_error
+    assert not (await _call(breaker, "k8s_list", {"kind": "Pod"})).is_error
+    assert (await _call(breaker, "k8s_delete", {"kind": "Pod", "name": "frontend-abc"})).is_error
+    assert (await _call(breaker, "k8s_patch", {"kind": "Pod", "name": "frontend-abc", "patch": {}})).is_error
+    assert (
+        await _call(breaker, "k8s_apply", {"resource": {"kind": "Pod", "metadata": {"name": "frontend-abc"}}})
+    ).is_error
+    assert [call[0] for call in client.calls] == ["get", "list"]

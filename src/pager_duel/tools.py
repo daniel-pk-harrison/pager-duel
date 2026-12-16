@@ -8,9 +8,11 @@ side holds no general write tools: its repairs are the fixed repair set.
 
 A monitoring query is a request path with its query string; the server refuses
 any path off `MONITORING_ENDPOINTS` before the reader is called. The list is the
-first gate; the reader (Task 14) enforces its own copy, derived from the install
-record, on top. The v3 trace paths are the only ones Jaeger 2.21+ serves in this
-chart (`base_path: /jaeger/ui`) — the trial's "only its v3 API answered".
+first gate, derived from the shop's monitoring chart (Jaeger serving only its v3
+API under `/jaeger/ui`, the Prometheus query paths, the log store's `/_search`);
+Task 13's install record is the authority and Task 14's reader enforces its own
+copy on top. A wrong entry over-refuses; it cannot under-refuse, because this
+module performs no HTTP itself.
 
 Every call is logged with its input and its output on the `pager_duel.tools`
 logger; the orchestration turns those records into the recording's `steps` events.
@@ -18,6 +20,7 @@ logger; the orchestration turns those records into the recording's `steps` event
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, cast
@@ -38,7 +41,9 @@ type Side = Literal["breaker", "oncall"]
 type ToolResult = dict[str, Any] | list[dict[str, Any]]
 
 # The kinds a side may read and, where it holds writes, write. Secrets are not among
-# them: the inventory refuses them too, but the kind list is the first gate.
+# them: the inventory refuses them too, but the kind list is the first gate. Pods are
+# readable but never writable: their names are generated, so the install-time
+# inventory cannot enumerate them and the referee's diff never sees a Pod change.
 ALLOWED_KINDS = frozenset({"Deployment", "Service", "ConfigMap", "NetworkPolicy", "Pod"})
 
 # Read-only request paths, per monitoring tool. Exact matches on the path before "?".
@@ -112,6 +117,17 @@ def _str(value: object) -> str:
     return value
 
 
+_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+
+
+def _name(value: object) -> str:
+    """A resource name: a DNS-1123 subdomain, so it can never be a path or carry injected text."""
+    name = _str(value)
+    if len(name) > 253 or not _NAME_RE.match(name):
+        raise _Refused(f"{name!r} is not a Kubernetes resource name (a DNS-1123 subdomain)")
+    return name
+
+
 def _need(arguments: dict[str, Any], key: str) -> object:
     if key not in arguments:
         raise _Refused(f"missing argument {key!r}")
@@ -130,10 +146,22 @@ def _check_kind(kind: str) -> None:
 
 
 def _check_write(inventory: frozenset[str], kind: str, name: str) -> None:
-    """A write must name a served kind and stay off the off-limits inventory."""
+    """A write must name a writable kind and stay off the off-limits inventory."""
     _check_kind(kind)
+    if kind == "Pod":
+        raise _Refused(
+            "Pods are read-only here: their names are generated, so the inventory cannot cover them "
+            "and the referee's diff never sees a Pod change"
+        )
     if f"{kind}/{name}" in inventory:
         raise _Refused(f"{kind}/{name} is on the off-limits inventory; no write to it is allowed")
+
+
+def _check_patch(changes: dict[str, Any]) -> None:
+    """A patch may not rename or move its resource, matching what `k8s_apply` already refuses to restate."""
+    metadata = changes.get("metadata")
+    if isinstance(metadata, dict) and ("name" in metadata or "namespace" in metadata):
+        raise _Refused("a patch cannot rename or move a resource: metadata.name and metadata.namespace are immutable")
 
 
 def _check_endpoint(tool: str, query: str) -> None:
@@ -170,7 +198,7 @@ class _Toolbox:
 
     def k8s_get(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         _check_kind(kind)
         resource = self._client.get(kind, self._namespace, name)
         if resource is None:
@@ -189,7 +217,7 @@ class _Toolbox:
         manifest = cast("dict[str, Any]", resource)
         kind = _str(manifest.get("kind"))
         metadata = cast("dict[str, Any]", manifest.get("metadata") or {})
-        name = _str(metadata.get("name"))
+        name = _name(metadata.get("name"))
         stated = metadata.get("namespace")
         if stated is not None and stated != self._namespace:
             raise _Refused(f"writes stay inside {self._namespace}, not {stated!r}")
@@ -199,29 +227,34 @@ class _Toolbox:
 
     def k8s_patch(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         patch = _need(arguments, "patch")
         if not isinstance(patch, dict):
             raise _Refused("'patch' must be an object")
         changes = cast("dict[str, Any]", patch)
         _check_write(self._inventory, kind, name)
+        _check_patch(changes)
         self._client.patch(kind, self._namespace, name, changes)
         return {"patched": f"{kind}/{name}"}
 
     def k8s_delete(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         _check_write(self._inventory, kind, name)
         self._client.delete(kind, self._namespace, name)
         return {"deleted": f"{kind}/{name}"}
 
     def k8s_logs(self, arguments: dict[str, Any]) -> ToolResult:
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         container = arguments.get("container")
+        if container is not None:
+            container = _str(container)
         return {"logs": self._client.logs(self._namespace, name, container)}
 
     def k8s_events(self, arguments: dict[str, Any]) -> ToolResult:
         name = arguments.get("name")
+        if name is not None:
+            name = _name(name)
         return {"events": self._client.events(self._namespace, name)}
 
     def metric_query(self, arguments: dict[str, Any]) -> ToolResult:
@@ -241,14 +274,14 @@ class _Toolbox:
 
     def repair_restore(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         _check_write(self._inventory, kind, name)
         self._client.restore(kind, self._namespace, name)
         return {"restored": f"{kind}/{name}"}
 
     def repair_scale(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         replicas = _need(arguments, "replicas")
         if not isinstance(replicas, int) or isinstance(replicas, bool):
             raise _Refused("'replicas' must be an integer")
@@ -260,7 +293,7 @@ class _Toolbox:
 
     def repair_rollout_restart(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
-        name = _str(_need(arguments, "name"))
+        name = _name(_need(arguments, "name"))
         if kind != "Deployment":
             raise _Refused(f"{kind!r} has no rollout to restart; only Deployments do")
         _check_write(self._inventory, kind, name)
