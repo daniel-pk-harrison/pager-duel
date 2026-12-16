@@ -13,7 +13,7 @@ from mcp import Client
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent
 
-from pager_duel.tools import MAX_RESULT_CHARS, make_server
+from pager_duel.tools import MAX_RESULT_CHARS, MONITORING_ENDPOINTS, MONITORING_EXAMPLES, make_server
 
 NS = "shop"
 
@@ -121,6 +121,12 @@ async def _tool_names(server: Server[Any]) -> set[str]:
     return {tool.name for tool in listing.tools}
 
 
+async def _tool_descriptions(server: Server[Any]) -> dict[str, str]:
+    async with Client(server) as client:
+        listing = await client.list_tools()
+    return {tool.name: tool.description or "" for tool in listing.tools}
+
+
 def _fixed_clock() -> datetime:
     return datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC)
 
@@ -182,6 +188,49 @@ async def test_monitoring_endpoints_are_fixed_and_readonly() -> None:
         ("traces", "/jaeger/ui/api/v3/traces?service=frontend"),
         ("logs", "/_search?q=error"),
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["metric_query", "trace_query", "log_query"])
+async def test_endpoint_refusals_name_every_allowed_path(tool: str) -> None:
+    """The milestone 1 on-call model guessed addresses and every query was refused; a refusal must name the allowed paths."""
+    reader = FakeReader()
+    oncall = make_server(FakeKubeClient(), NS, "oncall", INVENTORY, reader)
+    # One query fails the fixed-endpoint gate itself, one the list; both refusals name every allowed path.
+    for query in ("api/v3/traces", "/api/traces?service=frontend"):
+        result = await _call(oncall, tool, {"query": query})
+        assert result.is_error, query
+        text = _text(result)
+        for path in MONITORING_ENDPOINTS[tool]:
+            assert path in text, (tool, query, path)
+    assert reader.calls == []
+
+
+@pytest.mark.anyio
+async def test_monitoring_descriptions_name_the_allowed_addresses() -> None:
+    """The descriptions never said the query is a path or which paths are allowed; each now lists them and gives one working example."""
+    oncall = make_server(FakeKubeClient(), NS, "oncall", INVENTORY, FakeReader())
+    descriptions = await _tool_descriptions(oncall)
+    for tool in MONITORING_EXAMPLES:
+        description = descriptions[tool]
+        for path in MONITORING_ENDPOINTS[tool]:
+            assert path in description, tool
+        assert MONITORING_EXAMPLES[tool] in description, tool
+
+
+@pytest.mark.anyio
+async def test_every_model_gets_the_same_descriptions() -> None:
+    """One table feeds both servers' listings, so the breaker and the on-call model never see different text for a tool they share."""
+    breaker = await _tool_descriptions(make_server(FakeKubeClient(), NS, "breaker", INVENTORY, FakeReader()))
+    oncall = await _tool_descriptions(make_server(FakeKubeClient(), NS, "oncall", INVENTORY, FakeReader()))
+    shared = set(breaker) & set(oncall)
+    assert shared, "the two sides share no tool at all"
+    for name in shared:
+        assert breaker[name] == oncall[name], name
+    # The monitoring tools are the on-call side's alone, and their text is the one table's.
+    for tool in MONITORING_EXAMPLES:
+        assert tool not in breaker, tool
+        assert tool in oncall, tool
 
 
 @pytest.mark.anyio

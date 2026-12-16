@@ -62,6 +62,15 @@ MONITORING_ENDPOINTS: dict[str, tuple[str, ...]] = {
     "log_query": ("/_search",),
 }
 
+# One example query per monitoring tool that returns data from the real shop. The tool
+# descriptions and the real-shop tests take their text from here, so an example cannot
+# drift from the allowlist it demonstrates.
+MONITORING_EXAMPLES: dict[str, str] = {
+    "metric_query": "/api/v1/query?query=up",
+    "trace_query": "/jaeger/ui/api/v3/traces?service=frontend&limit=5",
+    "log_query": "/_search?q=*:*",
+}
+
 RESTARTED_AT_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 
 # One tool result enters the agent's message history as-is, and that history is never
@@ -174,13 +183,24 @@ def _check_patch(changes: dict[str, Any]) -> None:
         raise _Refused("a patch cannot rename or move a resource: metadata.name and metadata.namespace are immutable")
 
 
+def _allowed_paths(tool: str) -> str:
+    return ", ".join(MONITORING_ENDPOINTS[tool])
+
+
 def _check_endpoint(tool: str, query: str) -> None:
-    """The query's path must be on this tool's fixed endpoint list; the whole query goes on."""
+    """The query's path must be on this tool's fixed endpoint list; the whole query goes on.
+
+    A refusal names every allowed path, so a model that guessed wrong can retry with one.
+    """
     path = query.partition("?")[0]
     if not path.startswith("/") or path.startswith("//"):
-        raise _Refused(f"{tool!r} takes a path on a fixed endpoint, not {query!r}")
+        raise _Refused(
+            f"{tool!r} takes a path on a fixed endpoint, not {query!r}. Allowed paths: {_allowed_paths(tool)}"
+        )
     if path not in MONITORING_ENDPOINTS[tool]:
-        raise _Refused(f"{path!r} is not on the fixed endpoint list for {tool!r}")
+        raise _Refused(
+            f"{path!r} is not on the fixed endpoint list for {tool!r}. Allowed paths: {_allowed_paths(tool)}"
+        )
 
 
 def _query(arguments: dict[str, Any], tool: str) -> str:
@@ -337,6 +357,12 @@ _OBJ_SCHEMA: dict[str, Any] = {"type": "object"}
 _INT_SCHEMA: dict[str, Any] = {"type": "integer"}
 _KN: dict[str, Any] = {"kind": _KIND_SCHEMA, "name": _NAME_SCHEMA}
 
+
+def _monitoring_description(tool: str, first: str) -> str:
+    """A monitoring tool's description: what it queries, the paths it allows, and one example that works."""
+    return f"{first} Allowed paths: {_allowed_paths(tool)}. Example: {MONITORING_EXAMPLES[tool]}."
+
+
 # The whole tool surface in one table; deny by default means a name not listed here does not exist.
 _TOOL_ENTRIES: tuple[ToolEntry, ...] = (
     ("k8s_get", "Read one resource of the shop namespace.", _KN, ["kind", "name"]),
@@ -346,9 +372,24 @@ _TOOL_ENTRIES: tuple[ToolEntry, ...] = (
     ("k8s_delete", "Delete one resource.", _KN, ["kind", "name"]),
     ("k8s_logs", "Read a pod's logs.", {"name": _NAME_SCHEMA, "container": {"type": "string"}}, ["name"]),
     ("k8s_events", "Read the namespace's events, or one resource's.", {"name": _NAME_SCHEMA}, []),
-    ("metric_query", "Query the monitoring stack's metrics.", {"query": _QUERY_SCHEMA}, ["query"]),
-    ("trace_query", "Query traces through the v3 API.", {"query": _QUERY_SCHEMA}, ["query"]),
-    ("log_query", "Query the log store.", {"query": _QUERY_SCHEMA}, ["query"]),
+    (
+        "metric_query",
+        _monitoring_description("metric_query", "Query the monitoring stack's metrics."),
+        {"query": _QUERY_SCHEMA},
+        ["query"],
+    ),
+    (
+        "trace_query",
+        _monitoring_description("trace_query", "Query traces through the v3 API."),
+        {"query": _QUERY_SCHEMA},
+        ["query"],
+    ),
+    (
+        "log_query",
+        _monitoring_description("log_query", "Query the log store."),
+        {"query": _QUERY_SCHEMA},
+        ["query"],
+    ),
     ("repair_patch", "Repair: merge-patch one resource.", {**_KN, "patch": _OBJ_SCHEMA}, ["kind", "name", "patch"]),
     ("repair_delete", "Repair: delete one bad resource.", _KN, ["kind", "name"]),
     ("repair_restore", "Repair: restore one resource from the known-good manifest.", _KN, ["kind", "name"]),

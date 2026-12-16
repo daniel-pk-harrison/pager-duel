@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from pager_duel import install, monitoring
-from pager_duel.tools import MONITORING_ENDPOINTS
+from pager_duel.tools import MONITORING_ENDPOINTS, MONITORING_EXAMPLES
 
 # What a healthy Prometheus, Jaeger v3 and OpenSearch answer, for the fakes.
 _ENVELOPE: dict[str, Any] = {"status": "success", "data": [], "hits": {"hits": []}}
@@ -267,6 +267,20 @@ def test_log_query_returns_data(real_shop: None) -> None:
     finally:
         reader.stop()
     assert isinstance(entries, list)
+
+
+def test_the_description_examples_return_data(real_shop: None) -> None:
+    """Each monitoring tool's description teaches its example query; on the installed stack each one comes back with data."""
+    reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE)
+    try:
+        series = reader.metrics(MONITORING_EXAMPLES["metric_query"])
+        traces = reader.traces(MONITORING_EXAMPLES["trace_query"])
+        entries = reader.logs(MONITORING_EXAMPLES["log_query"])
+    finally:
+        reader.stop()
+    assert series, "the metric example returned no series"
+    assert traces, "the trace example returned no traces"
+    assert entries, "the log example returned no entries"
 
 
 def test_health_reports_every_inventory_component(real_shop: None) -> None:
