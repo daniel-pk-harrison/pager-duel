@@ -69,7 +69,7 @@ The website lives in `site/`, with the pnpm scripts `lint`, `typecheck`, `test` 
 ## Models and cluster
 
 - The local model is `qwen4-35b` at `http://127.0.0.1:9932`, in OpenAI style (`/v1/chat/completions`) and Anthropic style (`/v1/messages`). It is also the model you run on, and it takes four requests at once. Never stop or restart it.
-- Keys for the hosted model are in `~/.config/pager-duel/keys`, one per line, used in that order. Only the program reads that file. Keys never appear in output, logs, recordings or commits.
+- Keys for the hosted models are in `~/.config/pager-duel/keys`, one per line. Both models use the first key, then the next one when it fails on sign-in or runs out of credit. Only the program reads that file. Keys never appear in output, logs, recordings or commits.
 - Tests and CI never call a hosted model. A hosted run needs a flag that turns it on and a cap in dollars.
 - Your session sets `ANTHROPIC_BASE_URL` to the local server, and Anthropic's libraries read it. Left alone, a hosted match would be played by the local model and recorded as Claude. So the hosted client always passes `base_url="https://api.anthropic.com"` itself, a test proves it while that variable is set, and every recording holds the model name the server answered with.
 - Recordings go in a folder named `recordings/`, as `.json` or `.jsonl`: those do not count toward a pull request's size.

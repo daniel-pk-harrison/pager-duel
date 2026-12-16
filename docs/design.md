@@ -334,12 +334,14 @@ SDK types never leak past it, so a model swap is a one-file change.
 - **gpt-oss-120b** (second local model): already on the PC and too big to share
   the card, so the owner starts it and only owner-started runs play it.
   OpenAI-style endpoint, same adapter as qwen4-35b.
-- **Claude Sonnet 5.5** (`claude-sonnet-5-5`, hosted): the hosted model.
-  Chosen over Opus 5.5 because with prompt caching a side costs about $0.40 per
-  match instead of $0.80, which doubles the final run's size inside the same $400,
-  and because the pilot and the final run must use one model to be comparable.
-  If the pilot's cost report shows the final run fits Opus comfortably, the choice
-  is revisited in the committed final-run spec — before the final run, not during.
+- **Claude Opus 5.5** (`claude-opus-5-5`, hosted) and **Claude Sonnet 5.5**
+  (`claude-sonnet-5-5`, hosted): the owner chose both.
+  They face the same outages, share one cap and one adapter, and play in the
+  pilot and the final run alike.
+  With prompt caching a side costs about $0.80 per match on Opus and $0.40 on
+  Sonnet, so an accepted outage costs about $1.50 across the grid, plus one side
+  for every hosted break that is rejected or repeated.
+  The pilot's cost report replaces these estimates.
 
 Every adapter: explicit timeout per call; backoff retry on 429/5xx/timeouts
 honoring `Retry-After`; 4xx validation errors are never retried;
@@ -503,7 +505,7 @@ something shownable.
    recording; plus the scripted match in `tests/cluster/` on the stand-in shop,
    and the early answer on whether standard Qwen4 plays the breaker.
 2. **A free breaker**: Qwen4 invents, validates, replays and de-duplicates breaks.
-3. **Any model on either side**: gpt-oss-120b and the hosted model with its cap,
+3. **Any model on either side**: gpt-oss-120b and the two hosted models with one cap,
    and runs that stop and resume.
 4. **The website**: replays from real recordings.
 5. **Results**: pilot, the committed final-run spec, final run, write-up, README.
@@ -525,6 +527,6 @@ Making the repo public and turning on Pages are the owner's.
 | The repeat rule | section 9 |
 | The hold period | section 7 |
 | The second local model | section 11: gpt-oss-120b, owner-started |
-| Which hosted Claude model | section 11: Sonnet 5.5, revisited only in the committed final-run spec |
+| How the hosted matches fit the cap | section 11 for the estimates and the cap, section 13 for the final run's size |
 | The stand-in shop for CI | section 6 |
 | The website's presentation | section 15 |
