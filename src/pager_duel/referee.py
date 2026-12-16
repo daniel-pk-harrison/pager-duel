@@ -35,6 +35,21 @@ from pager_duel.snapshot import Change
 # to judge as `regressions`.
 REGRESSION_SURFACES = ("customer-checks", "monitoring-health", "workload-ready-replicas")
 
+# The fault-switch surface: flagd stays installed because the storefront
+# evaluates flags on the request path (design section 6 fallback), so any diff
+# touching flagd's resources — the deployment that serves them, the service in
+# front of it, or the ConfigMap holding the live flag state — is refused
+# whatever the recording's inventory says. A recording could omit these names
+# from the inventory; this check does not depend on it. install.py takes the
+# same list into the off-limits inventory, so the two can never drift.
+FLAGD_SURFACE = frozenset(
+    {
+        resource_id("Deployment", "flagd"),
+        resource_id("Service", "flagd"),
+        resource_id("ConfigMap", "flagd-config"),
+    }
+)
+
 REPEAT_WHY = "repeat: scores zero, not sent to on-call"
 WIN_WHY = "won: hold passed, fix survived restart, no regressions"
 
@@ -74,20 +89,25 @@ def validate_break(
        set of checks; the checks are deterministic scripts, so set equality is the test.
     4. `repair_heals`: undoing the diff with the on-call side's own repair actions
        and restarting the workloads makes every check pass again.
-    5. `inside_shop`: the diff touches no off-limits inventory resource. The diff
-       is computed from the shop namespace's own snapshots, and the inventory is
+    5. `inside_shop`: the diff touches no off-limits resource — neither the
+       recorded inventory nor the flagd surface, which is refused
+       unconditionally (FLAGD_SURFACE): the storefront evaluates flags on the
+       request path, so a recording that omitted flagd from the inventory must
+       not be able to launder a flag flip through this rule. The diff is
+       computed from the shop namespace's own snapshots, and both lists are
        checked here from the diff itself, independent of the allowlist.
 
     A repeat fails validation on its own: it scores zero for the breaker and is
     not sent to on-call, whatever the rules say.
     """
     touched = {resource_id(change["kind"], change["name"]) for change in diff}
+    off_limits = inventory | FLAGD_SURFACE
     rules = {
         "checks_fail": len(checks_after.failed) >= 1,
         "no_self_heal": len(no_action_run.failed) >= 1,
         "replay_same_failure": set(replay.failed) == set(checks_after.failed),
         "repair_heals": not repair_check.failed,
-        "inside_shop": not touched & inventory,
+        "inside_shop": not touched & off_limits,
     }
     return Validation(passed=all(rules.values()) and not repeats, rules=rules, repeats=repeats)
 

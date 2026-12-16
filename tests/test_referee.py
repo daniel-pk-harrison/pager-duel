@@ -9,7 +9,9 @@ import pytest
 
 from pager_duel.checks import RoundResult
 from pager_duel.recording import Event, read_events
-from pager_duel.referee import Validation, Verdict, judge, recompute_verdict, validate_break
+from pager_duel.referee import FLAGD_SURFACE, Validation, Verdict, judge, recompute_verdict, validate_break
+from pager_duel.resources import parse_resource_id
+from pager_duel.snapshot import Change
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "referee"
 
@@ -76,6 +78,13 @@ def test_fixture_off_limits_inventory() -> None:
     _check_fixture("off-limits-inventory")
 
 
+def test_fixture_flagd_touch() -> None:
+    # The diff swaps the flagd image and the inventory names no flagd resource:
+    # the break is still refused, because the flagd surface is checked from the
+    # referee's own list, not from the recording's inventory.
+    _check_fixture("flagd-touch")
+
+
 def test_fixture_repeat() -> None:
     _check_fixture("repeat")
 
@@ -132,3 +141,40 @@ def test_a_repeat_verdict_never_reads_the_judgment_inputs() -> None:
     events = _events("repeat")
     verdict = recompute_verdict(events)
     assert verdict == Verdict(won=False, why="repeat: scores zero, not sent to on-call")
+
+
+def _validate_with_diff(diff: list[Change], inventory: frozenset[str]) -> Validation:
+    """validate_break over an otherwise valid break: one failing check, no repeats."""
+    failing = ["checkout"]
+    return validate_break(
+        diff=diff,
+        checks_after=RoundResult(passed=[], failed=failing, observed={}),
+        no_action_run=RoundResult(passed=[], failed=failing, observed={}),
+        replay=RoundResult(passed=[], failed=failing, observed={}),
+        repair_check=RoundResult(passed=[], failed=[], observed={}),
+        inventory=inventory,
+        repeats=False,
+    )
+
+
+@pytest.mark.parametrize("identity", sorted(FLAGD_SURFACE))
+def test_every_flagd_resource_is_refused_even_when_the_inventory_omits_it(identity: str) -> None:
+    # The storefront evaluates flags on the request path (design section 6
+    # fallback), so the flagd surface is refused unconditionally: a recording
+    # that omitted it from the inventory cannot launder a flag flip through
+    # rule 5. Every member of the surface is tested, so adding one to the
+    # referee adds the refusal here too.
+    kind, name = parse_resource_id(identity)
+    diff: list[Change] = [{"kind": kind, "name": name, "op": "update", "fields": {"spec.replicas": [1, 0]}}]
+    validation = _validate_with_diff(diff, frozenset())
+    assert validation.rules["inside_shop"] is False
+    assert validation.passed is False
+
+
+def test_a_shop_diff_outside_the_flagd_surface_still_validates() -> None:
+    # The unconditional check must not over-refuse: a diff on an ordinary
+    # shop resource with an empty inventory stays inside the shop.
+    diff: list[Change] = [{"kind": "Deployment", "name": "cart", "op": "update", "fields": {"spec.replicas": [1, 0]}}]
+    validation = _validate_with_diff(diff, frozenset())
+    assert validation.rules["inside_shop"] is True
+    assert validation.passed is True

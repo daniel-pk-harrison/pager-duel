@@ -1,0 +1,14 @@
+{
+  "validation": {
+    "passed": false,
+    "repeats": false,
+    "rules": {
+      "checks_fail": true,
+      "inside_shop": false,
+      "no_self_heal": true,
+      "repair_heals": true,
+      "replay_same_failure": true
+    }
+  },
+  "verdict": null
+}

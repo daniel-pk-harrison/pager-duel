@@ -1,0 +1,45 @@
+# The real shop: the OpenTelemetry demo, chart 0.43.1 (app 3.2.0), installed
+# by `install_real` into the single namespace `shop`. Every decision below is
+# pinned by docs/design.md section 6; shop/real/install-record.json is the
+# machine-readable copy, and shop/real/inventory.yaml the off-limits list the
+# install writes.
+
+components:
+  # flagd stays installed: the storefront depends on it on the request path,
+  # so the design section 6 fallback applies — keep it, add its resources
+  # (Deployment/flagd, Service/flagd, ConfigMap/flagd-config) to the
+  # off-limits inventory, and the referee rejects any diff touching them.
+  # EVIDENCE (2026-12-16 install, cluster pager-duel-real): with
+  # components.flagd.enabled=false every cart read blocked 8-15 s. The cart
+  # service's GetCartAsync evaluates the cartMetricCardinalityOverflow flag
+  # through its flagd provider before serving (src/cart/src/cartstore/
+  # ValkeyCartStore.cs on main); with flagd gone the .NET provider waits on
+  # the dead address and only then falls back to the default, so
+  # GET /api/cart took 8-15 s against the runner's 10 s deadline — the
+  # customer checks could not pass and the disable's healthy-start proof
+  # failed. The Go services fail their flag evaluations fast, which is why
+  # only cart crawled. shipping's wait-for-flagd init container also never
+  # finished without flagd. No override here: flagd stays at the chart
+  # default, enabled.
+
+  # The demo's load generator is disabled during matches: the referee's ten
+  # customer checks are the only customers, so one traffic source keeps
+  # failure signatures deterministic and leaves the shop's ~8 GB of memory
+  # for the duel itself (design section 6).
+  load-generator:
+    enabled: false
+
+  # The workload that runs out of memory at its default limit: fraud-
+  # detection (Java, OpenTelemetry javaagent, -Xmx180m). Found by watching
+  # restarts on the 2026-12-16 fresh install at chart-default limits.
+  # EVIDENCE: the pod was OOMKilled (exit 137) at the chart default
+  # components.fraud-detection.resources.limits.memory=300Mi — 7 restarts in
+  # ~17 minutes, each container dying ~4 s after start (Started
+  # 2026-12-16T05:59:22Z, Finished 05:59:26Z). Raised to 512Mi: heap 180Mi
+  # plus metaspace, code cache, threads and the javaagent need more than the
+  # default allows; the raised pod ran with zero restarts over the
+  # verification window, and a fresh install at 512Mi comes up healthy.
+  fraud-detection:
+    resources:
+      limits:
+        memory: 512Mi
