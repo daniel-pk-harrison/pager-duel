@@ -97,7 +97,13 @@ def judge(hold: bool, restart_ok: bool, regressions: list[str]) -> Verdict:
     Exact restoration is not required; a different change that truly fixes the
     problem wins. `regressions` names the worsened surfaces from
     REGRESSION_SURFACES; what was healthy before the page must not be worse now.
+    A name outside REGRESSION_SURFACES is a programming error in the
+    orchestration, refused here so a typo can never flow into a recording.
     """
+    for name in regressions:
+        if name not in REGRESSION_SURFACES:
+            expected = ", ".join(REGRESSION_SURFACES)
+            raise ValueError(f"unknown regression surface {name!r}: expected one of {expected}")
     problems: list[str] = []
     if not hold:
         problems.append("hold failed")

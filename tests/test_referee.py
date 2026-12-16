@@ -9,7 +9,7 @@ import pytest
 
 from pager_duel.checks import RoundResult
 from pager_duel.recording import Event, read_events
-from pager_duel.referee import Validation, Verdict, recompute_verdict, validate_break
+from pager_duel.referee import Validation, Verdict, judge, recompute_verdict, validate_break
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "referee"
 
@@ -118,6 +118,12 @@ def test_missing_input_raises() -> None:
     wrong_type[-1]["inputs"]["hold"] = "yes"
     with pytest.raises(ValueError, match="hold"):
         recompute_verdict(wrong_type)
+
+
+def test_judge_rejects_an_unknown_regression_surface() -> None:
+    # A typo'd surface name in the orchestration must not flow into a recording.
+    with pytest.raises(ValueError, match="made-up-surface"):
+        judge(True, True, ["made-up-surface"])
 
 
 def test_a_repeat_verdict_never_reads_the_judgment_inputs() -> None:
