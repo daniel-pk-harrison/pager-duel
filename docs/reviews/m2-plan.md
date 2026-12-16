@@ -3,7 +3,8 @@
 Branch `docs/m2-plan`, base `9b2e0b8` (main), head at review time `11ee41f`.
 The artifact under review is the plan document itself, `docs/plans/m2.md` — a plan is an artifact of the north star's phase table and goes through the review loop once, like any other pull request.
 The review loop ran per AGENTS.md: one reviewer subagent, then one checker subagent, one after the other.
-Both reports are copied verbatim below; the five confirmed findings are fixed in `e4fe073`, and the Response section reports the gates at the fixed head.
+Both reports are copied below; the five confirmed findings are fixed in `e4fe073`, and the Response section reports the gates at the fixed head.
+One deviation from word-for-word: `ruff format` normalizes whitespace inside the checker's quoted Python block (it adds two blank lines after the `noop` definition), because CI's format gate checks this file; the reports' words are unchanged.
 A literal scan of this record for home paths, Windows paths and user directories comes back clean; nothing needed sanitizing.
 
 ## Review
@@ -65,6 +66,8 @@ $ grep -n "def test_\|_HealingScriptAgent\|_ScriptAgent" tests/cluster/test_matc
 ```python
 def noop(name: str, kubeconfig: Path) -> None:
     pass
+
+
 monkeypatch.setattr(cli, "BREAKS_DIR", tmp_path)
 monkeypatch.setattr(cli.cluster, "cluster_down", noop)
 assert cli.main(["match", "--break", "does-not-exist", "--on-call", "qwen4-35b"]) == 1
