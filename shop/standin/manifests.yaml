@@ -1,0 +1,130 @@
+# The stand-in shop on Kubernetes: one namespace, a catalog ConfigMap,
+# a backend and a frontend deployment, one Service each.
+# __NAMESPACE__ is replaced at install time; __CATALOG_BLOCK__ is replaced
+# with the contents of catalog.json, indented under the block scalar.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: __NAMESPACE__
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: standin-catalog
+  namespace: __NAMESPACE__
+data:
+  catalog.json: |
+    __CATALOG_BLOCK__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: __NAMESPACE__
+  labels:
+    app: standin
+    role: backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: standin
+      role: backend
+  template:
+    metadata:
+      labels:
+        app: standin
+        role: backend
+    spec:
+      containers:
+        - name: standin
+          image: pager-duel-standin:test
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: STANDIN_ROLE
+              value: backend
+            - name: STANDIN_CATALOG
+              value: /etc/standin/catalog.json
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            tcpSocket:
+              port: 8000
+            periodSeconds: 2
+          volumeMounts:
+            - name: catalog
+              mountPath: /etc/standin
+              readOnly: true
+      volumes:
+        - name: catalog
+          configMap:
+            name: standin-catalog
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: __NAMESPACE__
+spec:
+  selector:
+    app: standin
+    role: backend
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: __NAMESPACE__
+  labels:
+    app: standin
+    role: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: standin
+      role: frontend
+  template:
+    metadata:
+      labels:
+        app: standin
+        role: frontend
+    spec:
+      containers:
+        - name: standin
+          image: pager-duel-standin:test
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: STANDIN_ROLE
+              value: frontend
+            # The Service, not a pod IP: pod IPs change on restart.
+            - name: STANDIN_BACKEND_URL
+              value: http://backend.__NAMESPACE__.svc.cluster.local:8000
+            - name: STANDIN_FAIL_CHECKOUT
+              value: "false"
+          ports:
+            - containerPort: 8000
+          # Readiness only, never liveness: /healthz 503s when the backend
+          # is down, and a liveness probe would crash-loop the frontend
+          # during any backend fault, wiping its in-memory cart mid-match.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: __NAMESPACE__
+spec:
+  selector:
+    app: standin
+    role: frontend
+  ports:
+    - port: 8000
+      targetPort: 8000
