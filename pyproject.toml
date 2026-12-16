@@ -1,0 +1,23 @@
+[project]
+name = "pager-duel"
+version = "0.1.0"
+description = "One AI agent breaks a live Kubernetes shop. Another is on call."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.15"
+dependencies = []
+
+[dependency-groups]
+dev = ["prek", "pyright", "pytest", "ruff", "zizmor"]
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+filterwarnings = ["error"]
+faulthandler_timeout = 120
+faulthandler_exit_on_timeout = true

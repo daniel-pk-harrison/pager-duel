@@ -1,0 +1,48 @@
+# Git hooks, installed with `uv run prek install`. CI runs the same checks again.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: format
+        entry: uv run ruff format
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: ruff-check
+        name: lint
+        entry: uv run ruff check
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: message
+        name: commit message
+        entry: uv run python gates/policy.py message
+        language: system
+        stages: [commit-msg]
+      - id: types
+        name: types
+        entry: uv run pyright
+        language: system
+        pass_filenames: false
+        files: \.py$
+        stages: [pre-push]
+      - id: tests
+        name: tests
+        entry: uv run pytest -q -x --ignore=tests/cluster
+        language: system
+        pass_filenames: false
+        files: \.(py|toml|lock|json|txt)$
+        stages: [pre-push]
+      - id: site
+        name: website
+        entry: sh -c 'pnpm --dir site lint && pnpm --dir site typecheck && pnpm --dir site test'
+        language: system
+        pass_filenames: false
+        files: ^site/
+        stages: [pre-push]

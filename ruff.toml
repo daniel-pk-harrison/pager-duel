@@ -1,0 +1,18 @@
+line-length = 120
+
+# Hooks run on whatever python3 a visitor has, so they keep to older syntax.
+[per-file-target-version]
+".claude/hooks/*.py" = "py312"
+
+[lint]
+extend-select = ["ANN", "BLE", "C90", "ERA", "PGH", "PT", "S", "SIM", "TID"]
+# Starting a program from a list of arguments is how this project runs kubectl and git. S602, a shell, stays on.
+ignore = ["S603", "S607"]
+
+[lint.mccabe]
+max-complexity = 12
+
+[lint.per-file-ignores]
+"tests/**" = ["S101"]
+# The guard names /tmp as the one place a delete may happen.
+".claude/hooks/guard.py" = ["S108"]

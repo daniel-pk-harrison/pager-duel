@@ -1,0 +1,15 @@
+# Files only the owner changes. One glob per line; ** matches any depth.
+# A pull request that touches one fails unless it has the label `owner-gate-change`.
+gates/protected.txt
+gates/policy.py
+gates/run.py
+.github/workflows/ci.yml
+.claude/**
+.pre-commit-config.yaml
+ruff.toml
+pyrightconfig.json
+tests/gates/**
+docs/north-star.md
+AGENTS.md
+CLAUDE.md
+LICENSE

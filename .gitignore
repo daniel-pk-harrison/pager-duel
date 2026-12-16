@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Website
+node_modules/
+site/dist/
+
+# Local state: cluster settings, the builder's notes, secrets
+.cluster/
+.superpowers/
+.claude/settings.local.json
+.env*

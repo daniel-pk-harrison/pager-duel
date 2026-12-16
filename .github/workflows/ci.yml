@@ -1,0 +1,167 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.13.15"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      site: ${{ steps.look.outputs.site }}
+      cluster: ${{ steps.look.outputs.cluster }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: See which parts changed
+        id: look
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          touched() { [ "$EVENT" = push ] || ! git diff --quiet HEAD^1 HEAD -- "$@"; }
+          site=false; cluster=false
+          if [ -f site/package.json ] && touched site .github/workflows/ci.yml; then site=true; fi
+          if [ -d tests/cluster ] && touched src tests/cluster pyproject.toml uv.lock .github/workflows/ci.yml; then cluster=true; fi
+          printf 'site=%s\ncluster=%s\n' "$site" "$cluster" | tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      # The base branch's copy of the rules, so a pull request cannot loosen its own check.
+      - name: Project rules, pull request
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git show HEAD^1:gates/policy.py > "$RUNNER_TEMP/policy.py"
+          uv run python "$RUNNER_TEMP/policy.py" pr --base "$(git rev-parse HEAD^1)" --number "$NUMBER"
+      - name: Project rules, main
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        run: uv run python gates/policy.py main
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: uv run ruff format --check
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: uv run ruff check --output-format=github
+      - name: Types
+        if: ${{ !cancelled() }}
+        run: uv run pyright
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: uv run pytest --ignore=tests/cluster --durations=10 --durations-min=1
+      - name: Added gates
+        if: ${{ !cancelled() }}
+        run: uv run python gates/run.py
+      - name: Known holes in dependencies
+        if: ${{ !cancelled() }}
+        run: uv audit --locked
+      - name: Workflows
+        if: ${{ !cancelled() }}
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/actionlint.tgz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          uv run zizmor --offline .github
+      - name: Secrets
+        if: ${{ !cancelled() }}
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact .
+
+  site:
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: site/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm audit --audit-level high
+
+  cluster:
+    needs: changes
+    if: needs.changes.outputs.cluster == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          install_only: true
+      - run: uv sync --locked
+      - name: A scripted match on a small cluster
+        run: uv run pytest tests/cluster
+
+  # The one check GitHub requires. It fails if any job above failed, was cancelled or never ran.
+  gate:
+    needs: [changes, checks, site, cluster]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - env:
+          REQUIRED: ${{ needs.changes.result == 'success' && needs.checks.result == 'success' }}
+          BROKEN: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo "required jobs passed: $REQUIRED, anything broken: $BROKEN"
+          [ "$REQUIRED" = true ] && [ "$BROKEN" = false ]
