@@ -2,7 +2,8 @@
 
 Diff reviewed: 7b7f875..d11ee6d (src/pager_duel/snapshot.py, tests/test_snapshot.py).
 Task: docs/plans/m1.md Task 5. Reviewer and checker were fresh subagents, run one
-after the other; their reports are copied below without editorial changes.
+after the other; their reports are copied below, with one edit: the checker's
+repo path was replaced by "the repo root" to satisfy the no-home-paths rule.
 
 ## Review
 
@@ -112,9 +113,9 @@ house rules (stdlib only, no kubernetes import, pyright/ruff/gates clean).
 
 Checker: independent verification of the reviewer's findings on
 src/pager_duel/snapshot.py and tests/test_snapshot.py at HEAD d11ee6d.
-Every repro ran against the committed module via `uv run --project
-/home/dharr/dev/pager-duel python <script>` with a dict-backed fake
-client copied from tests/test_snapshot.py. Baseline: the committed test
+Every repro ran against the committed module via `uv run python <script>`
+from the repo root, with a dict-backed fake client copied from
+tests/test_snapshot.py. Baseline: the committed test
 suite passes (`uv run pytest tests/test_snapshot.py -q` → `9 passed in
 0.01s`), consistent with the reviewer's note that fixtures are dot-free.
 
