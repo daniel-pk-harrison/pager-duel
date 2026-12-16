@@ -36,15 +36,38 @@ spec:
         app: standin
         role: backend
     spec:
+      # Bounded and non-root: the stand-in proves less if it can eat the node
+      # or run as root. The backend's SQLite file lives on a writable /tmp.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: standin
           image: pager-duel-standin:test
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 48Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
           env:
             - name: STANDIN_ROLE
               value: backend
             - name: STANDIN_CATALOG
               value: /etc/standin/catalog.json
+            - name: STANDIN_DB_PATH
+              value: /tmp/standin-catalog.db
           ports:
             - containerPort: 8000
           readinessProbe:
@@ -55,10 +78,14 @@ spec:
             - name: catalog
               mountPath: /etc/standin
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: catalog
           configMap:
             name: standin-catalog
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -93,10 +120,28 @@ spec:
         app: standin
         role: frontend
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: standin
           image: pager-duel-standin:test
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 48Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
           env:
             - name: STANDIN_ROLE
               value: frontend

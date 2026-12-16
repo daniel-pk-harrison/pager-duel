@@ -27,6 +27,7 @@ from typing import Any, cast
 
 from pager_duel.checks import RoundResult
 from pager_duel.recording import Event
+from pager_duel.resources import resource_id
 from pager_duel.snapshot import Change
 
 # The surfaces a regression is measured on. The orchestration measures them
@@ -80,7 +81,7 @@ def validate_break(
     A repeat fails validation on its own: it scores zero for the breaker and is
     not sent to on-call, whatever the rules say.
     """
-    touched = {f"{change['kind']}/{change['name']}" for change in diff}
+    touched = {resource_id(change["kind"], change["name"]) for change in diff}
     rules = {
         "checks_fail": len(checks_after.failed) >= 1,
         "no_self_heal": len(no_action_run.failed) >= 1,

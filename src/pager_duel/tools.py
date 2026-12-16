@@ -37,6 +37,8 @@ from mcp.types import (
     Tool,
 )
 
+from pager_duel.resources import resource_id
+
 log = logging.getLogger("pager_duel.tools")
 
 type Side = Literal["breaker", "oncall"]
@@ -155,7 +157,7 @@ def _check_write(inventory: frozenset[str], kind: str, name: str) -> None:
             "Pods are read-only here: their names are generated, so the inventory cannot cover them "
             "and the referee's diff never sees a Pod change"
         )
-    if f"{kind}/{name}" in inventory:
+    if resource_id(kind, name) in inventory:
         raise _Refused(f"{kind}/{name} is on the off-limits inventory; no write to it is allowed")
 
 
@@ -225,7 +227,7 @@ class _Toolbox:
             raise _Refused(f"writes stay inside {self._namespace}, not {stated!r}")
         _check_write(self._inventory, kind, name)
         self._client.apply(kind, self._namespace, manifest)
-        return {"applied": f"{kind}/{name}"}
+        return {"applied": resource_id(kind, name)}
 
     def k8s_patch(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
@@ -237,14 +239,14 @@ class _Toolbox:
         _check_write(self._inventory, kind, name)
         _check_patch(changes)
         self._client.patch(kind, self._namespace, name, changes)
-        return {"patched": f"{kind}/{name}"}
+        return {"patched": resource_id(kind, name)}
 
     def k8s_delete(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
         name = _name(_need(arguments, "name"))
         _check_write(self._inventory, kind, name)
         self._client.delete(kind, self._namespace, name)
-        return {"deleted": f"{kind}/{name}"}
+        return {"deleted": resource_id(kind, name)}
 
     def k8s_logs(self, arguments: dict[str, Any]) -> ToolResult:
         name = _name(_need(arguments, "name"))
@@ -279,7 +281,7 @@ class _Toolbox:
         name = _name(_need(arguments, "name"))
         _check_write(self._inventory, kind, name)
         self._client.restore(kind, self._namespace, name)
-        return {"restored": f"{kind}/{name}"}
+        return {"restored": resource_id(kind, name)}
 
     def repair_scale(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
@@ -291,7 +293,7 @@ class _Toolbox:
             raise _Refused(f"{kind!r} is not a workload that scales; only Deployments do")
         _check_write(self._inventory, kind, name)
         self._client.patch(kind, self._namespace, name, {"spec": {"replicas": replicas}})
-        return {"scaled": f"{kind}/{name}", "replicas": replicas}
+        return {"scaled": resource_id(kind, name), "replicas": replicas}
 
     def repair_rollout_restart(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
@@ -300,14 +302,14 @@ class _Toolbox:
             raise _Refused(f"{kind!r} has no rollout to restart; only Deployments do")
         _check_write(self._inventory, kind, name)
         self._client.patch(kind, self._namespace, name, self._restart_patch())
-        return {"restarted": f"{kind}/{name}"}
+        return {"restarted": resource_id(kind, name)}
 
     def repair_restart_shop(self, arguments: dict[str, Any]) -> ToolResult:
         restarted: list[str] = []
         skipped: list[str] = []
         for resource in self._client.list("Deployment", self._namespace):
             name = str(resource["metadata"]["name"])
-            if f"Deployment/{name}" in self._inventory:
+            if resource_id("Deployment", name) in self._inventory:
                 skipped.append(name)
                 continue
             self._client.patch("Deployment", self._namespace, name, self._restart_patch())
