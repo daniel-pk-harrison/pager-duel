@@ -2,16 +2,19 @@
 
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from mcp.server import Server
 
 from pager_duel import cli, match
 from pager_duel.checks import Check, Expect
+from pager_duel.models import ModelAdapter
+from pager_duel.recording import append_event
 
 
 def test_cluster_defaults() -> None:
@@ -197,6 +200,93 @@ def test_omitting_break_plays_a_free_match_with_the_local_model(
     assert isinstance(factories[0]("oncall", cli.LOCAL_MODEL, server, "the alert"), cli.OncallAgent)
 
 
+def test_the_breaker_agent_gets_the_seeded_fingerprints_and_the_plan_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The factory cmd_match hands play_match seeds the BreakerAgent with the plan's
+    fingerprints_seen and its step and wall-clock limits — pinned through a real --seen run,
+    where the seeded set is non-default and the validation of the file runs for real."""
+    recording = tmp_path / "seen.jsonl"
+    append_event(recording, {"type": "match", "break": "free", "requested_breaker_model": cli.LOCAL_MODEL})
+    append_event(
+        recording,
+        {
+            "type": "break",
+            "break": "free",
+            "repeats": False,
+            "diff": [
+                {
+                    "op": "update",
+                    "kind": "Service",
+                    "name": "frontend",
+                    "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+                }
+            ],
+        },
+    )
+
+    monkeypatch.setattr(cli.cluster, "cluster_up", _noop)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _noop)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _noop)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
+    monkeypatch.setattr(cli, "capture", _no_manifests)
+
+    plans: list[match.MatchPlan] = []
+    factories: list[match.AgentFactory] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+
+    recorded: list[dict[str, Any]] = []
+
+    class RecordingBreaker(cli.BreakerAgent):
+        """A BreakerAgent that records the seeded values it was built with."""
+
+        def __init__(
+            self,
+            adapter: ModelAdapter,
+            tools: Server[Any],
+            *,
+            fingerprints_seen: list[str],
+            max_steps: int = 40,
+            wall_clock_s: float = 1200.0,
+            clock: Callable[[], float] = time.monotonic,
+        ) -> None:
+            recorded.append(
+                {"fingerprints_seen": fingerprints_seen, "max_steps": max_steps, "wall_clock_s": wall_clock_s}
+            )
+            super().__init__(
+                adapter,
+                tools,
+                fingerprints_seen=fingerprints_seen,
+                max_steps=max_steps,
+                wall_clock_s=wall_clock_s,
+                clock=clock,
+            )
+
+    monkeypatch.setattr(cli, "BreakerAgent", RecordingBreaker)
+
+    assert cli.main(["match", "--on-call", "qwen4-35b", "--seen", str(recording), "--keep"]) == 0
+    assert len(plans) == 1
+    assert plans[0].fingerprints_seen == {"misrouted-port:frontend"}
+
+    # The factory the match was handed builds the breaker with the plan's own seeded values.
+    server: Server[object] = Server("test")
+    factories[0]("breaker", cli.LOCAL_MODEL, server, "")
+    assert recorded == [
+        {
+            "fingerprints_seen": sorted(plans[0].fingerprints_seen),
+            "max_steps": plans[0].breaker_max_steps,
+            "wall_clock_s": plans[0].wall_clock_s,
+        }
+    ]
+
+
 def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:
     def record(*args: str) -> None:
         calls.append(args)
@@ -261,6 +351,24 @@ def test_match_tears_down_by_name_even_when_startup_is_interrupted(
     with pytest.raises(KeyboardInterrupt):
         cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--kubeconfig", str(kubeconfig)])
     assert downed == [("pager-duel", kubeconfig)]
+
+
+def test_a_missing_seen_file_is_a_clean_error_before_the_cluster_exists(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """--seen is read and validated before cluster_up: a missing file is a clean error naming it,
+    and no cluster is ever created for a match that cannot start."""
+    missing = tmp_path / "no-such-recording.jsonl"
+
+    def never_up(name: str, kubeconfig: Path) -> None:
+        pytest.fail("the cluster came up before the --seen files were validated")
+
+    monkeypatch.setattr(cli.cluster, "cluster_up", never_up)
+    code = cli.main(["match", "--on-call", "qwen4-35b", "--seen", str(missing), "--keep"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "error:" in err
+    assert str(missing) in err
 
 
 def test_a_round_fails_when_its_forward_dies_behind_a_stranger_listener(monkeypatch: pytest.MonkeyPatch) -> None:
