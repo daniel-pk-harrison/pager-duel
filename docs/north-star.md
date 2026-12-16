@@ -46,7 +46,7 @@ There is no deadline. Quality sets the pace.
 Every line can be checked by someone who was not there.
 
 - [ ] One command, on a machine that meets the README's requirements, creates the cluster, plays a match and removes the cluster.
-- [ ] Each side's model is chosen by a setting. A standard Qwen4, a second local model and a hosted model have each played both sides, or their refusals are recorded.
+- [ ] Each side's model is chosen by a setting. A standard Qwen4, a second local model and the two hosted models have each played both sides, or their refusals are recorded.
 - [ ] The referee gives the right verdict on a fixed set of test matches with known answers, including the traps in section 5.
 - [ ] A run of many matches can be stopped, resumed and left alone overnight, and never passes its spending cap.
 - [ ] The pilot and the final run are complete, and the results table is produced from their recordings by one command.
@@ -141,7 +141,7 @@ None of its code is to be reused. These lessons are worth keeping:
 | Back end | Python: agents, referee, cluster control, command line |
 | Website | React and TypeScript, built to static files, published on GitHub Pages once the repo is public |
 | Agents | LangGraph, with their tools served over MCP |
-| Models | Standard Qwen4-35B-A3B, one other local model, one hosted Claude model. Each plays both sides |
+| Models | Standard Qwen4-35B-A3B, one other local model, and two hosted Claude models, Opus 5.5 and Sonnet 5.5. Each plays both sides |
 | Results | A full grid: every breaker model against every on-call model |
 | Run size | A pilot of 20 outages in total, split as evenly as possible between the breaker models, each faced by every on-call model. The pilot decides the size of the final run |
 | Hosted spending | $400 in total, pilot included, counted across both API keys, which are used one after the other. The program stops itself before the cap, and every hosted run reports what is left |
@@ -154,7 +154,7 @@ None of its code is to be reused. These lessons are worth keeping:
 
 The budget never limits the quality of the build.
 The builder runs on the owner's own card at no API cost, so nearly all of the $400 goes to Claude's match play.
-Tests of the hosted model while building draw on the same $400 and have no separate limit.
+Tests of the hosted models while building draw on the same $400 and have no separate limit.
 
 Use current stable versions and current practice for every tool.
 Look them up when choosing: do not rely on memory.
@@ -269,7 +269,7 @@ Never work around a refused command or a failing gate.
 
 ### What only the owner does
 
-- Supplies the hosted model's API keys, before the builder starts. `AGENTS.md` says where they are. The builder never prints, copies or commits them.
+- Supplies the API keys for the hosted models, before the builder starts. `AGENTS.md` says where they are. The builder never prints, copies or commits them.
 - Starts the pilot, the final run, and any test of a local model too big to share the card with the builder.
 - Makes the repo public and turns on the website.
 - Changes this document or loosens a gate.
@@ -293,7 +293,7 @@ Riskiest first. Each milestone ends with something that can be shown.
 
 1. **One real match.** A scripted break, Qwen4 on call, a referee that judges correctly, and a recording. Also find out early whether the standard Qwen4 agrees to play the breaker. If it refuses, record that and raise it with the owner.
 2. **A free breaker.** Breaks of the model's own invention, validated, replayed and checked for repeats.
-3. **Any model on either side.** The second local model, the hosted model with its cap, and runs that resume.
+3. **Any model on either side.** The second local model, the two hosted models with one shared cap, and runs that resume.
 4. **The website.** Replays from real recordings.
 5. **Results.** Pilot, written plan for the final run, final run, write-up, README.
 
@@ -306,7 +306,8 @@ Between milestones 3 and 5, work that needs the owner may be parked while the we
 - The rule for what counts as a repeat, within the examples in section 4.
 - The length of the hold period, given the 80 seconds seen in the trial.
 - The second local model. It must fit on a 72 GB card by itself, and gpt-oss-120b is already on the PC.
-- Which hosted Claude model. A match costs very roughly $0.80 for one side on Opus 5.5, or $0.40 on Sonnet 5.5.
+- How the hosted matches fit the cap. A match costs very roughly $0.80 for one side on Opus 5.5, and $0.40 on Sonnet 5.5.
+  With four models breaking in equal shares and every one of them on call, that is about $1.50 an outage.
   Both sides cost about the same. That comes from the trial's average token counts, and only holds with prompt caching, so caching is required. Without it, the same match costs about four times as much.
   Long matches cost far more than average.
   Every hosted run reports its real cost per match after the first few, and stops if that would not fit the cap.
