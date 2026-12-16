@@ -172,8 +172,8 @@ def test_the_free_agent_factory_builds_the_two_real_agents() -> None:
     )
     server: Server[object] = Server("test")
     factory = cli._free_agent_factory(plan)
-    assert isinstance(factory.make("breaker", cli.LOCAL_MODEL, server, ""), cli.BreakerAgent)
-    assert isinstance(factory.make("oncall", cli.LOCAL_MODEL, server, "the alert"), cli.OncallAgent)
+    assert isinstance(factory("breaker", cli.LOCAL_MODEL, server, ""), cli.BreakerAgent)
+    assert isinstance(factory("oncall", cli.LOCAL_MODEL, server, "the alert"), cli.OncallAgent)
 
 
 def test_omitting_break_plays_a_free_match_with_the_local_model(
