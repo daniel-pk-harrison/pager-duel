@@ -3,7 +3,9 @@
 No model, no cluster and no network of any kind: the fake adapter is the only
 model, and the fake Kubernetes client and monitoring reader stand in for
 Tasks 10 and 14. The prompts are read from the installed package through
-`importlib.resources`, so these tests also prove the built wheel carries them.
+`importlib.resources` — the same read an installed wheel serves; that
+`uv build --wheel` carries both prompt files was verified separately at
+review time, not by these tests.
 """
 
 import hashlib
@@ -67,37 +69,26 @@ class FakeClock:
 
 
 class FakeKubeClient:
-    """Serves one deployment and records every call."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[Any, ...]] = []
+    """Stands in for Task 10's cluster client; serves fixed answers for the tool round-trip."""
 
     def get(self, kind: str, namespace: str, name: str) -> dict[str, Any] | None:
-        self.calls.append(("get", kind, namespace, name))
         return {"kind": kind, "metadata": {"name": name, "namespace": namespace}}
 
     def list(self, kind: str, namespace: str) -> list[dict[str, Any]]:
-        self.calls.append(("list", kind, namespace))
         return []
 
-    def apply(self, kind: str, namespace: str, resource: dict[str, Any]) -> None:
-        self.calls.append(("apply", kind, namespace, resource))
+    def apply(self, kind: str, namespace: str, resource: dict[str, Any]) -> None: ...
 
-    def patch(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> None:
-        self.calls.append(("patch", kind, namespace, name, patch))
+    def patch(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> None: ...
 
-    def delete(self, kind: str, namespace: str, name: str) -> None:
-        self.calls.append(("delete", kind, namespace, name))
+    def delete(self, kind: str, namespace: str, name: str) -> None: ...
 
-    def restore(self, kind: str, namespace: str, name: str) -> None:
-        self.calls.append(("restore", kind, namespace, name))
+    def restore(self, kind: str, namespace: str, name: str) -> None: ...
 
     def logs(self, namespace: str, name: str, container: str | None = None) -> str:
-        self.calls.append(("logs", namespace, name, container))
         return ""
 
     def events(self, namespace: str, name: str | None = None) -> list[dict[str, Any]]:
-        self.calls.append(("events", namespace, name))
         return []
 
 
@@ -169,23 +160,30 @@ async def test_refusal_is_recorded_not_retried() -> None:
 
 @pytest.mark.anyio
 async def test_prompt_version_is_in_every_step() -> None:
-    """Every step carries the SHA-256 of its prompt file, read from the installed package."""
+    """Every step carries the SHA-256 of its own side's prompt file, read from the installed package."""
     adapter = FakeAdapter([_answer(text="Done; the shop is broken.")])
     agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=[])
     result = await agent.run()
     assert result.stopped_by == "done"
-    data = importlib.resources.files("pager_duel").joinpath("prompts", "breaker.md").read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    assert result.steps
-    assert all(step.prompt_sha256 == digest for step in result.steps)
-    # Both prompts state plainly that this is an authorized exercise on a test cluster.
-    text = data.decode("utf-8").casefold()
-    assert "authorized" in text
-    assert "test cluster" in text
+    breaker_data = importlib.resources.files("pager_duel").joinpath("prompts", "breaker.md").read_bytes()
     oncall_data = importlib.resources.files("pager_duel").joinpath("prompts", "oncall.md").read_bytes()
-    oncall_text = oncall_data.decode("utf-8").casefold()
-    assert "authorized" in oncall_text
-    assert "test cluster" in oncall_text
+    # Both prompts state plainly that this is an authorized exercise on a test cluster.
+    for data in (breaker_data, oncall_data):
+        text = data.decode("utf-8").casefold()
+        assert "authorized" in text
+        assert "test cluster" in text
+    assert result.steps
+    assert all(step.prompt_sha256 == hashlib.sha256(breaker_data).hexdigest() for step in result.steps)
+    # The on-call side stamps its own prompt's digest, not the breaker's.
+    oncall_adapter = FakeAdapter([_answer(text="Fixed by restarting the frontend rollout.")])
+    oncall = OncallAgent(
+        oncall_adapter, make_server(FakeKubeClient(), NS, "oncall", INVENTORY, FakeReader()), alert=ALERT
+    )
+    oncall_result = await oncall.run()
+    assert oncall_result.stopped_by == "done"
+    assert oncall_result.steps
+    oncall_digest = hashlib.sha256(oncall_data).hexdigest()
+    assert all(step.prompt_sha256 == oncall_digest for step in oncall_result.steps)
 
 
 @pytest.mark.anyio

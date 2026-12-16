@@ -1,9 +1,11 @@
 """Local stubs for the two langgraph modules `pager_duel.agents` imports.
 
-langgraph ships no `py.typed` inside its `graph` subpackage, so pyright's strict
-mode calls it untyped (langchain-ai/langgraph#9659, unfixed as of langgraph 1.3.3,
-the current stable). These stubs cover only what the agents import.
-Delete them when a langgraph release marks its subpackages typed.
+`langgraph` is a namespace package and pyright ignores its top-level `py.typed`
+for `langgraph.graph`, so strict pyright reports missing type stubs there; the
+real inline types also leak `Unknown` fragments from langgraph's own overload
+signatures (langchain-ai/langgraph#9659, open as of langgraph 1.3.3, the
+current stable). These stubs cover only what the agents import.
+Delete them when a langgraph release fixes #9659.
 """
 
 from typing import Literal
