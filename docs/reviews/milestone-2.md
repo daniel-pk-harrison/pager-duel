@@ -334,3 +334,11 @@ The fixes are commit ad24d00 (`docs(milestone): the wording the recordings suppo
   The milestone file's prose carries the error; reshaping the recording's terminal events would be a product change outside this task.
 
 Gate state at ad24d00: ruff format left the file unchanged and `gates/run.py` exits 0 — the recording_schema gate re-validates the milestone file's wording against the recordings.
+
+### Addendum — the CI failure and the milestone file (after the review loop)
+
+CI run 49871812193's checks job failed on the policy gate: `policy: docs/milestones/2.md: needs a line Recording: recordings/<file>`, and the same for `Verdict:`. Reproduced locally with the CI's own command (`uv run python gates/policy.py pr --base 0c60ada99afc0cfbeda5c439540c2a5e8273e3ed --number 36` → exit 1, the same two problems).
+
+The cause is a collision the plan review's Finding 3 did not catch: `gates/policy.py` — protected, run by CI from the base copy — requires every added `docs/milestones/<n>.md` to carry both lines, with the `Recording:` line resolving to a non-empty file, while the plan's all-fail branch omits them because no match validated and a match that never validated has no verdict. No all-fail milestone file can pass the gate, so the plan's Step 2/4 branch was unexecutable as written.
+
+Ruling: AGENTS.md's milestone rule outranks the plan — the milestone file states what a finished milestone shows, from a real match with a real model, and a parked milestone's artifact is its parked issue. The branch therefore removes `docs/milestones/2.md`; the wording fixes F1, F4 and F5 above landed in that file and stand in the branch's history, and their substance rides the pull request body and the issue. The plan's steps 4 and 5 are unticked with a ruling note; `gates/policy.py` is untouched. The milestone file returns in a future PR, with real lines, when a validated free match exists. A second issue records the collision for the owner: if an all-fail milestone file should be a mergeable artifact, the protected policy gate needs an owner change.
