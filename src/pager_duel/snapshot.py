@@ -84,13 +84,16 @@ def net_diff(before: Snapshot, after: Snapshot) -> list[Change]:
     return changes
 
 
-def apply_diff(client: Client, namespace: str, changes: list[Change]) -> None:
+def apply_diff(client: Client, namespace: str, changes: list[Change], *, missing_ok: bool = False) -> None:
     """Apply Changes to the live namespace in kind/name order.
 
     A create builds the resource from its fields; an update reads the current
     resource, sets each field to its new value and writes it back. A field
     whose new value is None deletes its dict key or truncates its list. A
-    resource that does not exist is refused for update and delete, not skipped.
+    resource that does not exist is refused for update and delete, not skipped
+    — unless `missing_ok`, which turns a delete of an already-gone resource
+    into a skip: the match's reset undoes a diff the on-call may have already
+    undone, and its undo of a create is a delete.
     """
     for change in sorted(changes, key=_sort_key):
         kind = change["kind"]
@@ -118,6 +121,8 @@ def apply_diff(client: Client, namespace: str, changes: list[Change]) -> None:
             client.apply(kind, namespace, current)
         elif op == "delete":
             if client.get(kind, namespace, name) is None:
+                if missing_ok:
+                    continue
                 raise ValueError(f"cannot delete {kind}/{name}: it does not exist in {namespace}")
             client.delete(kind, namespace, name)
         else:

@@ -356,6 +356,12 @@ def test_delete_of_a_missing_resource_is_refused() -> None:
         apply_diff(FakeClient({"ConfigMap": {}}), NAMESPACE, [change])
 
 
+def test_missing_ok_skips_a_delete_of_a_resource_already_gone() -> None:
+    change: dict[str, Any] = {"op": "delete", "kind": "ConfigMap", "name": "ghost", "fields": {}}
+
+    apply_diff(FakeClient({"ConfigMap": {}}), NAMESPACE, [change], missing_ok=True)
+
+
 def test_capture_strips_null_values() -> None:
     resource = {
         "apiVersion": "v1",

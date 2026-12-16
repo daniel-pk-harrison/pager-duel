@@ -296,6 +296,35 @@ async def test_known_good_reset_deletes_what_the_breaker_created(tmp_path: Path)
 
 
 @pytest.mark.anyio
+async def test_reset_tolerates_a_fix_that_already_deleted_the_break(tmp_path: Path) -> None:
+    """The on-call's own repair may have already undone part of the diff; the reset must not fail on it."""
+    client = FakeClient(_healthy())
+    rogue_spec: dict[str, Any] = {"podSelector": {}, "policyTypes": ["Ingress"]}
+    create_rogue: list[dict[str, Any]] = [
+        {"op": "create", "kind": "NetworkPolicy", "name": "rogue", "fields": {"spec": (None, rogue_spec)}}
+    ]
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        if side == "breaker":
+            return ScriptedAgent(lambda: apply_diff(client, NS, create_rogue))
+        return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(create_rogue)))
+
+    def rounds(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        names = [check.name for check in checks]
+        if client.get("NetworkPolicy", NS, "rogue") is None:
+            return RoundResult(passed=names, failed=[], observed={})
+        return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+
+    result = await _play(_plan(), client, tmp_path, agent_factory=make, check_runner=rounds)
+
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+    assert client.get("NetworkPolicy", NS, "rogue") is None
+
+
+@pytest.mark.anyio
 async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None:
     """A failed break whose reset round fails ends in MatchError, not a clean MatchResult."""
     client = FakeClient(_healthy())
