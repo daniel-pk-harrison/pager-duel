@@ -25,6 +25,8 @@ import copy
 from collections.abc import Sequence
 from typing import Any, Protocol, cast
 
+from pager_duel.resources import parse_resource_id, resource_id
+
 type Value = dict[str, "Value"] | list["Value"] | str | int | float | bool | None
 type ResourceState = dict[str, Any]
 type Snapshot = dict[str, ResourceState]
@@ -52,7 +54,7 @@ def capture(client: Client, namespace: str) -> Snapshot:
     for kind in KINDS:
         for resource in client.list(kind, namespace):
             state = _strip_noise(resource)
-            snapshot[f"{kind}/{state['metadata']['name']}"] = state
+            snapshot[resource_id(kind, state["metadata"]["name"])] = state
     return snapshot
 
 
@@ -65,15 +67,15 @@ def net_diff(before: Snapshot, after: Snapshot) -> list[Change]:
     changes: list[Change] = []
     fields: list[tuple[str, Value, Value]] = []
     for key in set(after) - set(before):
-        kind, name = _split(key)
+        kind, name = parse_resource_id(key)
         fields = [(path, None, value) for path, value in _leaves(after[key])]
         changes.append(_change("create", kind, name, fields))
     for key in set(before) - set(after):
-        kind, name = _split(key)
+        kind, name = parse_resource_id(key)
         fields = [(path, value, None) for path, value in _leaves(before[key])]
         changes.append(_change("delete", kind, name, fields))
     for key in set(before) & set(after):
-        kind, name = _split(key)
+        kind, name = parse_resource_id(key)
         fields = []
         _diff_value("", before[key], after[key], fields)
         if fields:
@@ -169,12 +171,6 @@ def _without_nulls(value: Value) -> Value:
     if isinstance(value, list):
         return [_without_nulls(item) for item in value if item is not None]
     return value
-
-
-def _split(key: str) -> tuple[str, str]:
-    """A "<kind>/<name>" snapshot key as its two parts."""
-    kind, _, name = key.partition("/")
-    return kind, name
 
 
 def _sort_key(change: Change) -> tuple[Any, Any]:

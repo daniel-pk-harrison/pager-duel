@@ -24,6 +24,7 @@ from pager_duel.checks import CHECK_COUNT, REQUEST_TIMEOUT_S, Check, RoundResult
 from pager_duel.kubeclient import build_clients, serves
 from pager_duel.recording import Event, append_event
 from pager_duel.referee import REPEAT_WHY, Validation, Verdict, judge, validate_break
+from pager_duel.resources import resource_id
 from pager_duel.snapshot import Change, ResourceState, apply_diff, capture, invert_diff, net_diff
 from pager_duel.tools import RESTARTED_AT_ANNOTATION, KubeClient, MonitoringReader, Side, make_server
 from pager_duel.tricks import fingerprint_set, is_repeat
@@ -215,7 +216,7 @@ class _World:
         stamp = datetime.now(UTC).isoformat()
         for resource in self.admin.list("Deployment", self.plan.namespace):
             name = str(resource["metadata"]["name"])
-            if f"Deployment/{name}" not in self.plan.inventory:
+            if resource_id("Deployment", name) not in self.plan.inventory:
                 self.admin.patch(
                     "Deployment",
                     self.plan.namespace,
