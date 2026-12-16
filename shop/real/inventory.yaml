@@ -1,0 +1,44 @@
+# The off-limits inventory of the real shop (design section 6): the chart's monitoring
+# components — workloads, services and ConfigMaps — flagd (kept installed: the storefront
+# evaluates flags on the request path, so its resources are off limits), and every Secret
+# in the namespace.
+# Written by install_real from a fresh install of the pinned chart; committed as data.
+offLimits:
+  - ConfigMap/flagd-config
+  - ConfigMap/grafana
+  - ConfigMap/grafana-alerting
+  - ConfigMap/grafana-config-dashboards
+  - ConfigMap/grafana-dashboard-agent-services
+  - ConfigMap/grafana-dashboard-apm-dashboard
+  - ConfigMap/grafana-dashboard-demo-dashboard
+  - ConfigMap/grafana-dashboard-events-by-name
+  - ConfigMap/grafana-dashboard-exemplars-dashboard
+  - ConfigMap/grafana-dashboard-linux-dashboard
+  - ConfigMap/grafana-dashboard-nginx-metrics
+  - ConfigMap/grafana-dashboard-opentelemetry-collector
+  - ConfigMap/grafana-dashboard-postgresql-dashboard
+  - ConfigMap/grafana-dashboard-self-observability
+  - ConfigMap/grafana-dashboard-spanmetrics-dashboard
+  - ConfigMap/grafana-dashboard-valkey-dashboard
+  - ConfigMap/grafana-datasources
+  - ConfigMap/grafana-sidecar-reload
+  - ConfigMap/opensearch-config
+  - ConfigMap/otel-collector-agent
+  - ConfigMap/prometheus
+  - ConfigMap/ui-config
+  - ConfigMap/user-config
+  - DaemonSet/otel-collector-agent
+  - Deployment/flagd
+  - Deployment/grafana
+  - Deployment/jaeger
+  - Deployment/prometheus
+  - Service/flagd
+  - Service/grafana
+  - Service/jaeger
+  - Service/opensearch
+  - Service/opensearch-headless
+  - Service/otel-collector
+  - Service/prometheus
+  - StatefulSet/opensearch
+  - Secret/grafana
+  - Secret/sh.helm.release.v1.otel-demo.v1

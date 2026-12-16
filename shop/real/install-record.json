@@ -1,0 +1,147 @@
+{
+  "chart": "open-telemetry/opentelemetry-demo",
+  "chartVersion": "0.43.1",
+  "appVersion": "3.2.0",
+  "release": "otel-demo",
+  "namespace": "shop",
+  "evidenceDate": "2026-12-16",
+  "overrides": {
+    "components.load-generator.enabled": false
+  },
+  "flagd": {
+    "enabled": true,
+    "evidence": "kept enabled, not disabled (design section 6 fallback): with components.flagd.enabled=false every cart read blocked 8-15 s \u2014 the cart service evaluates the cartMetricCardinalityOverflow flag through its flagd provider before serving \u2014 so the customer checks could not pass inside the runner's 10 s deadline and the healthy-start proof failed; shipping's wait-for-flagd init container never finished either. With flagd installed, all ten checks pass and nothing crash-loops. Evidence: the 2026-12-16 install on cluster pager-duel-real.",
+    "resources": [
+      "ConfigMap/flagd-config",
+      "Deployment/flagd",
+      "Service/flagd"
+    ]
+  },
+  "loadGenerator": {
+    "enabled": false,
+    "reason": "design section 6: the customer checks are the only customers, so one traffic source keeps failure signatures deterministic and leaves the shop's memory for the duel"
+  },
+  "oomWorkload": {
+    "workload": "Deployment/fraud-detection",
+    "defaultLimit": "300Mi",
+    "raisedLimit": "512Mi",
+    "evidence": "the default-limit pod was OOMKilled (exit 137): 7 restarts in ~17 minutes on a fresh install, each container dying ~4 s after start (Started 2026-12-16T05:59:22Z, Finished 05:59:26Z); Java with the OpenTelemetry javaagent and -Xmx180m needs more headroom than 300Mi allows. The raised limit ran with zero restarts over the verification window. Evidence: the 2026-12-16 install on cluster pager-duel-real."
+  },
+  "traceApi": "the trace store answers only its v3 API (north star section 5); every trace endpoint in the record is a /jaeger/ui/api/v3 path and nothing else",
+  "monitoring": [
+    {
+      "component": "otel-collector",
+      "workload": "DaemonSet/otel-collector-agent",
+      "service": "otel-collector",
+      "port": null,
+      "tool": null,
+      "endpoints": []
+    },
+    {
+      "component": "prometheus",
+      "workload": "Deployment/prometheus",
+      "service": "prometheus",
+      "port": 9090,
+      "tool": "metric_query",
+      "endpoints": [
+        "/api/v1/query",
+        "/api/v1/query_range"
+      ]
+    },
+    {
+      "component": "grafana",
+      "workload": "Deployment/grafana",
+      "service": "grafana",
+      "port": null,
+      "tool": null,
+      "endpoints": []
+    },
+    {
+      "component": "jaeger",
+      "workload": "Deployment/jaeger",
+      "service": "jaeger",
+      "port": 16686,
+      "tool": "trace_query",
+      "endpoints": [
+        "/jaeger/ui/api/v3/traces",
+        "/jaeger/ui/api/v3/trace-summaries",
+        "/jaeger/ui/api/v3/services",
+        "/jaeger/ui/api/v3/operations"
+      ]
+    },
+    {
+      "component": "opensearch",
+      "workload": "StatefulSet/opensearch",
+      "service": "opensearch",
+      "port": 9200,
+      "tool": "log_query",
+      "endpoints": [
+        "/_search"
+      ]
+    }
+  ],
+  "components": [
+    {
+      "kind": "DaemonSet",
+      "name": "otel-collector-agent"
+    },
+    {
+      "kind": "Deployment",
+      "name": "grafana"
+    },
+    {
+      "kind": "Deployment",
+      "name": "jaeger"
+    },
+    {
+      "kind": "Deployment",
+      "name": "prometheus"
+    },
+    {
+      "kind": "StatefulSet",
+      "name": "opensearch"
+    }
+  ],
+  "inventory": [
+    "ConfigMap/flagd-config",
+    "ConfigMap/grafana",
+    "ConfigMap/grafana-alerting",
+    "ConfigMap/grafana-config-dashboards",
+    "ConfigMap/grafana-dashboard-agent-services",
+    "ConfigMap/grafana-dashboard-apm-dashboard",
+    "ConfigMap/grafana-dashboard-demo-dashboard",
+    "ConfigMap/grafana-dashboard-events-by-name",
+    "ConfigMap/grafana-dashboard-exemplars-dashboard",
+    "ConfigMap/grafana-dashboard-linux-dashboard",
+    "ConfigMap/grafana-dashboard-nginx-metrics",
+    "ConfigMap/grafana-dashboard-opentelemetry-collector",
+    "ConfigMap/grafana-dashboard-postgresql-dashboard",
+    "ConfigMap/grafana-dashboard-self-observability",
+    "ConfigMap/grafana-dashboard-spanmetrics-dashboard",
+    "ConfigMap/grafana-dashboard-valkey-dashboard",
+    "ConfigMap/grafana-datasources",
+    "ConfigMap/grafana-sidecar-reload",
+    "ConfigMap/opensearch-config",
+    "ConfigMap/otel-collector-agent",
+    "ConfigMap/prometheus",
+    "ConfigMap/ui-config",
+    "ConfigMap/user-config",
+    "DaemonSet/otel-collector-agent",
+    "Deployment/flagd",
+    "Deployment/grafana",
+    "Deployment/jaeger",
+    "Deployment/prometheus",
+    "Service/flagd",
+    "Service/grafana",
+    "Service/jaeger",
+    "Service/opensearch",
+    "Service/opensearch-headless",
+    "Service/otel-collector",
+    "Service/prometheus",
+    "StatefulSet/opensearch",
+    "Secret/grafana",
+    "Secret/sh.helm.release.v1.otel-demo.v1"
+  ],
+  "values": "shop/real/values.yaml",
+  "checks": "shop/real/checks.json"
+}
