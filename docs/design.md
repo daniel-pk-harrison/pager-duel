@@ -63,7 +63,7 @@ every rejected piece of B and C reappears inside A only if a measured need force
 flowchart LR
   cli[pager-duel CLI] --> run[run ledger\nSQLite]
   cli --> match[match state machine]
-  match --> cluster[kind cluster\nshop + obs namespaces]
+  match --> cluster[kind cluster\nshop namespace]
   match --> referee[referee\npure code]
   match --> breaker[breaker agent\nLangGraph]
   match --> oncall[on-call agent\nLangGraph]
@@ -113,10 +113,17 @@ possible and testable against fixed fixtures.
 ## 6. Cluster and shop
 
 - The real shop is the OpenTelemetry demo, chart pinned at 0.43.1 (app 3.2.0),
-  installed with Helm into two namespaces: `shop` for the storefront workloads and
-  `obs` for the monitoring stack.
-  The split is a values override at install time; the chart's own defaults do not
-  provide it.
+  installed with Helm into one namespace, `shop`.
+  The chart cannot separate storefront from monitoring: every rendered object
+  lands in the release namespace, and its component toggles cover only the
+  observability pieces, so the monitoring stack and the demo's fault switches sit
+  beside the shop — exactly as the north star warns.
+  What sits beside the shop is kept off limits by the MCP allowlist (section 10):
+  both agents are refused any write to the monitoring workloads, the on-call
+  side's reads of them are limited to the fixed read-only query endpoints, and
+  the flagd fault switches are refused to both.
+  RBAC still scopes agent identities to the `shop` namespace with no Secrets
+  access, so every other namespace stays unreachable through the Kubernetes API.
 - Two known faults of that chart are handled at install, not at match time:
   the workload that runs out of memory at its default limit gets its limit raised
   (the value is recorded in the install file and in the match recording), and the
@@ -137,13 +144,13 @@ possible and testable against fixed fixtures.
   The referee's customer checks are the only customers:
   one traffic source keeps failure signatures deterministic and the shop's ~8 GB
   of memory for the duel itself.
-- Agents get Kubernetes RBAC scoped to the `shop` namespace only,
-  enforced by the cluster, not by prompts.
-  Through the Kubernetes API an agent identity cannot read `obs`, the
-  customer-check code or anything outside the shop.
-  Observability is also read over HTTP, where RBAC has no say: that one path is
-  the MCP server's fixed, read-only endpoint set (section 10), and nothing else
-  in the system talks to `obs`.
+- Agents get Kubernetes RBAC scoped to the `shop` namespace only, with no
+  Secrets access, enforced by the cluster, not by prompts.
+  Through the Kubernetes API an agent identity cannot reach the customer-check
+  code or anything outside the shop namespace.
+  The monitoring stack sits inside that namespace, and reading it over HTTP is
+  the one path RBAC has no say over: the MCP server's fixed, read-only endpoint
+  set (section 10), and nothing else in the system talks to it.
 - The stand-in shop for CI and referee fixtures is a small synthetic app of our
   own: two deployments behind a service, one database, plain manifests in `shop/`.
   It installs in seconds, needs no external images beyond a minimal one, and has
@@ -274,11 +281,12 @@ Tools are served over MCP by a per-match server the program starts.
 The allowlist is enforced in that server, deny by default, and it is the only
 place model-shaped input meets cluster-shaped actions;
 model output is never run through a shell.
-The observability reads are the one path into `obs`, and the server owns it
-end to end: a referee-started port-forward, a fixed list of query endpoints, and
-read-only verbs — anything off the list is refused before it leaves the process.
-Nothing in `obs` listens outside the cluster, and no agent holds credentials or
-network access that reach it any other way.
+The observability reads are the one path into the monitoring stack, and the
+server owns it end to end: a referee-started port-forward, a fixed list of query
+endpoints, and read-only verbs — anything off the list is refused before it
+leaves the process.
+Nothing in the monitoring stack listens outside the cluster, and no agent holds
+credentials or network access that reach it any other way.
 Typed arguments with schema validation; every call logged with input and output.
 
 Limits, chosen from the trial's averages (on-call took 29 model calls per match):
@@ -448,11 +456,13 @@ if one looks wrong it opens an issue and leaves it alone.
 ## 18. Security
 
 - Cluster permissions enforce the boundary, not prompts:
-  agents' RBAC is scoped to the `shop` namespace, so no agent identity can read
-  or write anything else through the Kubernetes API.
-  The `obs` stack is read-only through the MCP server's allowlisted endpoints —
-  the only network path into it — and writable by no agent;
-  the customer-check code and the host are reachable by no tool at all.
+  agents' RBAC is scoped to the `shop` namespace with no Secrets access, so no
+  agent identity can reach any other namespace through the Kubernetes API.
+  The monitoring stack sits beside the shop because the chart cannot separate
+  them, so the MCP allowlist is what keeps it off limits: read-only through the
+  server's fixed endpoints for the on-call side, written by no agent, and the
+  demo's flagd fault switches refused to both.
+  The customer-check code and the host are reachable by no tool at all.
 - The MCP allowlist is deny by default and the only path from model output to
   cluster action; model output is never run through a shell.
 - Local services listen on this machine only.
