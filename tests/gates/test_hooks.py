@@ -40,6 +40,14 @@ def branch(tmp_path: Path) -> Path:
         "cat AGENTS.md > /tmp/copy.md",
         "uv run pytest 2>&1 | tail -5",
         "for f in a b; do echo $f; done",
+        "helm repo add open-telemetry https://example.com/charts",
+        "kubectl version --client",
+        "gh api graphql -f query='query { viewer { login } }'",
+        "cp gates/policy.py /tmp/pager-duel/policy.py",
+        "cat > /tmp/pager-duel/body.md <<'EOF'\nIt's done.\nrm old files\n| kind create cluster |\nEOF",
+        "git commit -F - <<'EOF' && git push -u origin HEAD\nfix: don't wait\nEOF",
+        "# don't forget the lock\nuv lock",
+        "bash -c 'uv run pytest'",
     ],
 )
 def test_ordinary_commands_run(guard: ModuleType, branch: Path, root: Path, command: str) -> None:
@@ -76,6 +84,21 @@ def test_ordinary_commands_run(guard: ModuleType, branch: Path, root: Path, comm
         "kind delete cluster --name work",
         "cat ~/.config/pager-duel/keys",
         "echo 'line' 'unclosed",
+        "for f in /tmp/pager-duel/a /tmp/pager-duel/b; do rm $f; done",
+        "if [ -e src/old.py ]; then rm src/old.py; fi",
+        "! git push origin main",
+        "{ git push origin HEAD:main; }",
+        "while ! kubectl get pods; do sleep 2; done",
+        "bash -c 'git commit --no-verify -m x'",
+        "eval 'git push origin main'",
+        "export SKIP=tests && git push -u origin HEAD",
+        "git -c hook.prek-managed-pre-commit.command=true commit -m 'feat: x'",
+        "git config --unset-all hook.prek-managed-pre-push.command",
+        "gh issue edit 12 --add-label owner-gate-change",
+        "gh label create owner-gate-change",
+        "gh api graphql -f query='mutation { x }'",
+        "cat ~/.config/pager-duel/*",
+        "cat <<'EOF' && git push origin main\ntext\nEOF",
     ],
 )
 def test_shortcuts_are_refused(guard: ModuleType, branch: Path, root: Path, command: str) -> None:
@@ -113,6 +136,18 @@ def test_tools(
     assert bool(guard.check({"tool_name": tool, "tool_input": given, "cwd": str(root)}, root)) is refused
 
 
+def test_a_new_gate_can_be_changed_until_it_is_merged(guard: ModuleType, branch: Path, root: Path) -> None:
+    for name in ("gates/protected.txt", "gates/checks/mine.py"):
+        (branch / name).parent.mkdir(parents=True, exist_ok=True)
+        (branch / name).write_text((root / "gates/protected.txt").read_text(encoding="utf-8"), encoding="utf-8")
+    assert guard.gate_file("gates/checks/mine.py", branch, branch) is None
+    git = ["git", "-C", str(branch), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "x"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    assert guard.gate_file("gates/checks/mine.py", branch, branch)
+
+
 def ask_guard(root: Path, env: dict[str, str]) -> str:
     """Run the hook the way Claude Code does and return what it prints."""
     call: dict[str, Any] = {"tool_name": "AskUserQuestion", "tool_input": {}, "cwd": str(root)}
@@ -140,8 +175,9 @@ def test_the_wrong_model_does_no_work(root: Path) -> None:
         ({1, 2}, {3, 5}, [], False),
         ({1, 2, 4}, {3, 5}, [], True),
         ({1, 2, 3, 4, 5}, set[int](), [], True),
-        (set[int](), set[int](), [{"status": "running"}], True),
-        (set[int](), set[int](), [{"status": "completed"}], False),
+        (set[int](), set[int](), [{"type": "subagent"}], True),
+        (set[int](), set[int](), [{"type": "shell", "command": "timeout 900 uv run pytest tests/cluster"}], True),
+        (set[int](), set[int](), [{"type": "shell", "command": "kubectl port-forward svc/shop 8080"}], False),
     ],
 )
 def test_stopping(

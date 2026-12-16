@@ -17,15 +17,23 @@ from typing import Any
 
 BUILDER_MODEL = "qwen4-35b"
 LOCAL_SERVER = re.compile(r"https?://(127\.0\.0\.1|localhost)(:|/|$)")
-KEY_FILE = re.compile(r"\.config/pager-duel/keys\b")
+KEY_FILE = re.compile(r"\.config/pager-duel\b")
 KUBECONFIG = re.compile(r"(^|/)\.cluster/kubeconfig$")
 CLUSTER = re.compile(r"pager-duel(-[a-z0-9-]+)?")
 OWNER_LABEL = "owner-gate-change"
 SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", "|&", "\n"}
-WRAPPERS = {"env", "command", "nohup", "nice", "time", "timeout", "xargs", "sudo", "setsid", "stdbuf", "exec"}
+KEYWORDS = {"!", "{", "}", "if", "then", "elif", "else", "while", "until", "do"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+WRAPPERS = {"watch", "env", "command", "nohup", "nice", "time", "timeout", "xargs", "sudo", "setsid", "stdbuf", "exec"}
+HOOK_SETTINGS = ("core.hookspath", "hook.")
 SKIPS = {"SKIP", "PREK_SKIP", "PREK_NO_VERIFY", "HUSKY"}  # variables that turn git hooks off
-WRITERS = {"tee", "mv", "cp", "truncate", "install", "ln", "chmod", "rm", "dd", "patch"}
+WRITERS = {"tee", "mv", "truncate", "chmod", "rm", "dd", "patch"}
 
+HEREDOC = re.compile(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n.*?\n\s*\3(?=\W|$)", re.DOTALL)
+COMMENT = re.compile(r"^\s*#.*$", re.MULTILINE)
+OFFLINE_HELM = {"repo", "search", "show", "version", "template", "lint", "package", "dependency"}
+
+NO_HOOK_SKIPPING = "Git hooks are gates: they stay on. Fix what the hook complains about."
 NO_QUESTIONS = (
     "Nobody is here to answer. docs/north-star.md is the owner's answer. Where it is silent, decide, write the "
     "decision and its reason in the design doc or the pull request, and carry on."
@@ -47,6 +55,7 @@ def is_builder() -> bool:
 
 def split(command: str) -> list[list[str]]:
     """Split a shell line into its simple commands. Raises ValueError when quotes do not match."""
+    command = COMMENT.sub("", HEREDOC.sub(r"\1", command))  # text, not commands
     lexer = shlex.shlex(command.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -60,13 +69,15 @@ def split(command: str) -> list[list[str]]:
 
 
 def unwrap(words: list[str]) -> tuple[dict[str, str], list[str]]:
-    """Take leading VAR=value pairs and wrappers such as `timeout 5` off a command."""
+    """Take leading VAR=value pairs, shell keywords and wrappers such as `timeout 5` off a command."""
     variables: dict[str, str] = {}
     rest = list(words)
     while rest:
         name, equals, value = rest[0].partition("=")
         if equals and name.isidentifier():
             variables[name] = value
+            rest.pop(0)
+        elif rest[0] in KEYWORDS:
             rest.pop(0)
         elif PurePosixPath(rest[0]).name in WRAPPERS or rest[:2] in (["uv", "run"], ["pnpm", "exec"]):
             rest = rest[2:] if rest[0] in {"uv", "pnpm"} else rest[1:]
@@ -96,6 +107,14 @@ def read_globs(root: Path) -> list[str]:
     return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
 
 
+def is_merged(name: str, root: Path) -> bool:
+    """Say whether a file is on main: until then, the builder may still change its own new gate."""
+    found = subprocess.run(
+        ["git", "cat-file", "-e", f"origin/main:{name}"], cwd=root, capture_output=True, check=False, timeout=5
+    )
+    return found.returncode == 0
+
+
 def gate_file(name: str, cwd: Path, root: Path) -> str | None:
     """Return the path inside the repo if name is a gate file the builder may not change."""
     if not name or name.startswith("-"):
@@ -105,7 +124,7 @@ def gate_file(name: str, cwd: Path, root: Path) -> str | None:
     except (ValueError, RuntimeError):  # outside the repo, or no such home folder
         return None
     inside = PurePosixPath(path)
-    existing_gate = inside.full_match("gates/checks/**") and (root / path).is_file()
+    existing_gate = inside.full_match("gates/checks/**") and is_merged(str(inside), root)
     if existing_gate or any(inside.full_match(glob) for glob in read_globs(root)):
         return str(inside)
     return None
@@ -125,8 +144,8 @@ def check_git(words: list[str], cwd: Path) -> str | None:
     while args and args[0].startswith("-"):
         if args[0] == "-C" and len(args) > 1:
             cwd = cwd / args[1]
-        if "core.hookspath" in " ".join(args[:2]).lower():
-            return "Git hooks are gates: they stay on. Fix what the hook complains about."
+        if args[0] == "-c" and args[1:2] and args[1].lower().startswith(HOOK_SETTINGS):
+            return NO_HOOK_SKIPPING
         args = args[2:] if args[0] in {"-C", "-c"} else args[1:]
     if not args:
         return None
@@ -135,10 +154,12 @@ def check_git(words: list[str], cwd: Path) -> str | None:
     short_n = verb == "commit" and any(
         re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", f) and not re.match(r"-[mFCc]", f) for f in flags
     )
-    if "--no-verify" in flags or short_n:
-        return "Git hooks are gates: they stay on. Fix what the hook complains about."
-    if verb == "config" and any("core.hookspath" in word.lower() for word in rest):
-        return "Git hooks are gates: they stay on."
+    if (
+        "--no-verify" in flags
+        or short_n
+        or (verb == "config" and any(w.lower().startswith(HOOK_SETTINGS) for w in rest))
+    ):
+        return NO_HOOK_SKIPPING
     if verb == "commit" and on_main(cwd):
         return "No commits on main. Start a branch first: `git switch -c <type>/<short-name>`."
     if verb == "push":
@@ -155,7 +176,7 @@ def check_gh(words: list[str]) -> str | None:
     area, verb, rest = words[1:2], words[2:3], words[3:]
     if area == ["pr"] and verb == ["merge"] and "--admin" in rest:
         return "Merges wait for `gate`. Use `gh pr merge --auto --squash`."
-    if area == ["pr"] and OWNER_LABEL in " ".join(rest) and option(rest, "--add-label", "--label", "-l") is not None:
+    if OWNER_LABEL in " ".join(words) and verb not in (["list"], ["view"]):
         return f"Only the owner applies the label {OWNER_LABEL}."
     if area == ["repo"] and verb and verb[0] not in {"view", "list", "clone"}:
         return "Only the owner changes the repo's settings. Open an issue if one is needed."
@@ -171,13 +192,17 @@ def check_gh(words: list[str]) -> str | None:
     if area == ["api"]:
         method = option(words, "-X", "--method")
         sends = any(re.match(r"(-f|-F|--field|--raw-field|--input)", word) for word in words)
-        if (method and method.upper() != "GET") or (sends and not method):
+        query = verb == ["graphql"] and not re.search(r"\bmutation\b", " ".join(words))
+        if not query and ((method and method.upper() != "GET") or (sends and not method)):
             return "`gh api` is for reading here. Use `gh pr` and `gh issue` to write."
     return None
 
 
 def check_cluster(variables: dict[str, str], words: list[str]) -> str | None:
     """Every cluster command names this project's own cluster."""
+    offline = OFFLINE_HELM if words[0] == "helm" else {"kustomize"}
+    if words[1:2] and (words[1] in offline or (words[1] == "version" and "--client" in words)):
+        return None
     config = option(words, "--kubeconfig") or variables.get("KUBECONFIG", "")
     if words[0] == "kind":
         if words[1:2] not in (["create"], ["delete"], ["load"], ["export"]):
@@ -206,7 +231,9 @@ def check_writes(words: list[str], cwd: Path, root: Path) -> str | None:
     names = [words[i + 1] for i, word in enumerate(words[:-1]) if ">" in word and set(word) <= {">", "&"}]
     edits = words[0] in {"sed", "perl"} and any(word.startswith("-i") for word in words)
     removes = words[0] == "git" and words[1:2] in (["rm"], ["mv"])
-    if words[0] in WRITERS or edits or removes:
+    if words[0] in {"cp", "install", "ln"}:
+        names += words[-1:]
+    elif words[0] in WRITERS or edits or removes:
         names += words[1:]
     for name in names:
         found = gate_file(name, cwd, root)
@@ -222,10 +249,10 @@ def check_program(variables: dict[str, str], words: list[str], cwd: Path) -> str
             return check_git(words, cwd)
         case "gh":
             return check_gh(words)
-        case "kubectl" | "helm" | "kind" | "kustomize" | "k9s":
+        case "kubectl" | "helm" | "kind" | "k9s":
             return check_cluster(variables, words)
         case "prek" | "pre-commit" if "uninstall" in words:
-            return "Git hooks are gates: they stay on."
+            return NO_HOOK_SKIPPING
         case _:
             return None
 
@@ -233,18 +260,26 @@ def check_program(variables: dict[str, str], words: list[str], cwd: Path) -> str
 def check_bash(command: str, cwd: Path, root: Path) -> str | None:
     """Check every simple command in a shell line."""
     if KEY_FILE.search(command):
-        return "The key file is never read from a shell. The program reads it when a hosted run starts."
+        return (
+            "The key file is never read from a shell. The program reads it when a hosted run starts. "
+            "To name its path in a document, use the Write or Edit tool."
+        )
     try:
         commands = split(command)
     except ValueError:
-        return "The quotes in this command do not match. For long text, write a file and pass its path."
+        return "This command could not be read: check its quotes. For long text, write a file with the Write tool and pass its path."
     for raw in commands:
         variables, words = unwrap(raw)
         if SKIPS & variables.keys():
-            return "Git hooks are gates: they stay on."
+            return NO_HOOK_SKIPPING
         if not words:
             continue
-        problem = (
+        if words[0] in {"export", "declare", "typeset"} and SKIPS & {word.partition("=")[0] for word in words}:
+            return NO_HOOK_SKIPPING
+        inner = (
+            " ".join(words[1:]) if words[0] == "eval" else option(words, "-c", "-lc") if words[0] in SHELLS else None
+        )
+        problem = (check_bash(inner, cwd, root) if inner else None) or (
             check_delete(raw, words, len(commands) == 1)
             or check_program(variables, words, cwd)
             or check_writes(words, cwd, root)

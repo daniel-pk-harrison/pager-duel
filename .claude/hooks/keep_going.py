@@ -1,8 +1,9 @@
 """Stop hook: sends the builder back to work while a milestone is neither finished nor parked.
 
 Finished means docs/milestones/<n>.md is on main. Parked means an open issue labelled
-`parked` whose title starts with `M<n>:`. A turn may also end while a background job runs,
-because Claude Code wakes the session when the job ends.
+`parked` whose title starts with `M<n>:`. A turn may also end while a subagent or a command
+with a time limit runs in the background, because Claude Code wakes the session when it ends.
+A server never ends, so it does not count.
 It applies only to the builder: a session whose model runs on this machine.
 Standard library only.
 """
@@ -18,7 +19,7 @@ from typing import Any
 BUILDER_MODEL = "qwen4-35b"
 LOCAL_SERVER = re.compile(r"https?://(127\.0\.0\.1|localhost)(:|/|$)")
 MILESTONES = range(1, 6)
-ENDED = {"completed", "failed", "killed", "stopped", "cancelled", "error"}
+TIME_LIMIT = re.compile(r"(^|[;&|]\s*)timeout\s+(-\S+\s+)*\d")
 
 
 def run(root: Path, *args: str) -> str:
@@ -45,17 +46,26 @@ def find_parked(root: Path) -> set[int]:
     return {int(found[1]) for title in titles if (found := re.match(r"M([1-5]):", title))}
 
 
+def will_end(job: dict[str, Any]) -> bool:
+    """Say whether a background job is sure to end and wake the session."""
+    return job.get("type") in {"subagent", "workflow"} or bool(TIME_LIMIT.search(job.get("command") or ""))
+
+
 def decide(stop: dict[str, Any], finished: set[int], parked: set[int]) -> str | None:
     """Return why the builder has to carry on, or None if it may stop."""
-    jobs = [job for job in stop.get("background_tasks") or [] if str(job.get("status", "")).lower() not in ENDED]
+    jobs = stop.get("background_tasks") or []
     open_ones = [n for n in MILESTONES if n not in finished | parked]
-    if jobs or not open_ones:
+    if not open_ones or any(will_end(job) for job in jobs):
         return None
+    left_running = (
+        " Background jobs without a time limit are still running: stop the ones you are done with, and start long "
+        "ones as `timeout <seconds> <command>` so that you can wait for them."
+    )
     return (
         f"Not finished. Milestones still open: {', '.join(f'M{n}' for n in open_ones)}. Nobody is waiting to answer, so "
         "carry on: check `git status`, open pull requests, the plan and its ledger, then do the next task. If a milestone "
         "cannot proceed without the owner, open an issue labelled `parked`, titled `M<n>: <what is needed>`, saying what "
-        "was tried and what is needed, then do work that does not depend on it."
+        "was tried and what is needed, then do work that does not depend on it." + (left_running if jobs else "")
     )
 
 
