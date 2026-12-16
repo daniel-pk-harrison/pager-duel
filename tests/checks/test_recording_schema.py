@@ -148,6 +148,16 @@ def test_an_unreadable_recording_is_a_located_message(
     assert "Traceback" not in err
 
 
+def test_an_unparseable_json_recording_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A .json recording whose text does not parse is refused with a clear located message."""
+    _write(tmp_path, "recordings/bad.json", '[{"type": "schema", ')
+    assert GATE["main"](tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "recordings/bad.json" in err
+    assert "does not parse" in err
+    assert "Traceback" not in err
+
+
 def test_a_milestone_pointing_at_a_verdict_less_recording_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -99,7 +99,9 @@ def _json_array(path: Path) -> list[Any]:
     """A .json recording's parsed array, or an empty list when the file does not hold one."""
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError, OSError:
+    except json.JSONDecodeError:
+        return []
+    except OSError:
         return []
     return cast("list[Any]", parsed) if isinstance(parsed, list) else []
 
