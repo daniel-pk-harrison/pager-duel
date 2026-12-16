@@ -44,3 +44,37 @@ def test_install_stand_in_resolves_the_cluster_before_building_it(
     with pytest.raises(RuntimeError):
         cluster.install_stand_in(tmp_path / "kubeconfig")
     assert not [c for c in calls if c[:2] == ["docker", "build"]]
+
+
+def _wait_diagnostics_run(*, fail_diagnostics: bool) -> object:
+    """A stand-in for cluster._run whose wait times out; the diagnostic lookups answer, or fail."""
+
+    def run(cmd: list[str], *, stdin: str | None = None, timeout_s: int = 300) -> subprocess.CompletedProcess[str]:
+        if "wait" in cmd:
+            raise RuntimeError("kubectl wait failed with 1:\ntimed out waiting for the condition on pods/backend-x")
+        if fail_diagnostics:
+            raise RuntimeError("the api server is unreachable")
+        if cmd[3:5] == ["get", "pods"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="backend-x   0/1   CrashLoopBackOff   3   4m", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Warning  Unhealthy  Readiness probe failed", stderr="")
+
+    return run
+
+
+def test_a_timed_out_wait_names_the_stuck_pods(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timeout that says only "timed out" leaves a failed run blind: the error carries the pod state and recent events."""
+    monkeypatch.setattr(cluster, "_run", _wait_diagnostics_run(fail_diagnostics=False))
+    with pytest.raises(RuntimeError) as caught:
+        cluster.wait_ready(tmp_path / "kubeconfig", "shop", timeout_s=1)
+    message = str(caught.value)
+    assert "timed out waiting" in message
+    assert "CrashLoopBackOff" in message
+    assert "Readiness probe failed" in message
+
+
+def test_a_failed_diagnostic_never_masks_the_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dump is best-effort: when the lookups fail too, the original timeout still raises, marked unavailable."""
+    monkeypatch.setattr(cluster, "_run", _wait_diagnostics_run(fail_diagnostics=True))
+    with pytest.raises(RuntimeError, match="timed out waiting") as caught:
+        cluster.wait_ready(tmp_path / "kubeconfig", "shop", timeout_s=1)
+    assert "unavailable" in str(caught.value)

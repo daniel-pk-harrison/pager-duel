@@ -232,7 +232,8 @@ class _World:
     async def reset(self, diff: list[Change]) -> None:
         """The shop back to healthy: the diff undone first — the breaker's creates deleted —
         then the install manifests re-applied, so the install record has the last word."""
-        apply_diff(self.admin, self.plan.namespace, invert_diff(diff))
+        # missing_ok: the on-call's own repair may have already deleted what this undo deletes.
+        apply_diff(self.admin, self.plan.namespace, invert_diff(diff), missing_ok=True)
         if self.plan.known_good:
             for resource in self.plan.known_good:
                 kind = str(resource.get("kind", ""))

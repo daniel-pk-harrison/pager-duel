@@ -20,6 +20,7 @@ from pager_duel.models import Usage
 from pager_duel.recording import read_events
 from pager_duel.referee import WIN_WHY, recompute_verdict
 from pager_duel.snapshot import apply_diff, invert_diff
+from pager_duel.tricks import fingerprint_set
 
 NS = "shop"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -296,6 +297,35 @@ async def test_known_good_reset_deletes_what_the_breaker_created(tmp_path: Path)
 
 
 @pytest.mark.anyio
+async def test_reset_tolerates_a_fix_that_already_deleted_the_break(tmp_path: Path) -> None:
+    """The on-call's own repair may have already undone part of the diff; the reset must not fail on it."""
+    client = FakeClient(_healthy())
+    rogue_spec: dict[str, Any] = {"podSelector": {}, "policyTypes": ["Ingress"]}
+    create_rogue: list[dict[str, Any]] = [
+        {"op": "create", "kind": "NetworkPolicy", "name": "rogue", "fields": {"spec": (None, rogue_spec)}}
+    ]
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        if side == "breaker":
+            return ScriptedAgent(lambda: apply_diff(client, NS, create_rogue))
+        return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(create_rogue)))
+
+    def rounds(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        names = [check.name for check in checks]
+        if client.get("NetworkPolicy", NS, "rogue") is None:
+            return RoundResult(passed=names, failed=[], observed={})
+        return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+
+    result = await _play(_plan(), client, tmp_path, agent_factory=make, check_runner=rounds)
+
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+    assert client.get("NetworkPolicy", NS, "rogue") is None
+
+
+@pytest.mark.anyio
 async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None:
     """A failed break whose reset round fails ends in MatchError, not a clean MatchResult."""
     client = FakeClient(_healthy())
@@ -376,3 +406,22 @@ def test_load_break_round_trip(tmp_path: Path) -> None:
     pair = change["fields"]["spec.ports.0.targetPort"]
     assert pair[0] == 8000
     assert pair[1] != 8000
+
+
+def test_the_netpol_deny_script_creates_a_denying_policy() -> None:
+    """The committed second break: a rule-less ingress policy on the backend, fingerprinting to network-deny."""
+    change = match.load_break("standin-netpol-deny", BREAKS)[0]
+    assert (change["op"], change["kind"], change["name"]) == ("create", "NetworkPolicy", "backend-quarantine")
+
+    client = FakeClient(_healthy())
+    apply_diff(client, NS, [change])
+    policy = client.get("NetworkPolicy", NS, "backend-quarantine")
+    assert policy is not None
+    # A policy that selects the backend pods and lists Ingress without a single rule denies
+    # every packet that reaches them: the frontend is the backend's only client.
+    assert policy["spec"] == {
+        "podSelector": {"matchLabels": {"app": "standin", "role": "backend"}},
+        "policyTypes": ["Ingress"],
+    }
+
+    assert fingerprint_set([change]) == {"network-deny:backend-quarantine"}

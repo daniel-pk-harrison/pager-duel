@@ -161,6 +161,18 @@ def uninstall_stand_in(kubeconfig: Path, namespace: str) -> None:
     _kubectl(kubeconfig, "delete", "-f", "-", "--ignore-not-found", stdin=_render_manifests(namespace))
 
 
+def _wait_diagnostics(kubeconfig: Path, namespace: str) -> str:
+    """A best-effort state dump for a timed-out wait: the pod list and recent events, or why they are unavailable."""
+    parts: list[str] = []
+    for args in (("get", "pods", "-o", "wide"), ("get", "events", "--sort-by=.metadata.creationTimestamp")):
+        shown = " ".join(args)
+        try:
+            parts.append(f"$ kubectl {shown} -n {namespace}\n{_kubectl(kubeconfig, *args, timeout_s=60)}")
+        except (RuntimeError, subprocess.SubprocessError, OSError) as err:
+            parts.append(f"$ kubectl {shown} -n {namespace}\n<unavailable: {err}>")
+    return "\n".join(parts)[:4000]
+
+
 def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
     """Block until every pod in the namespace is Ready, or raise on timeout.
 
@@ -168,6 +180,8 @@ def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
     yet, and kubectl wait refuses an empty namespace at once ("no matching
     resources found") instead of waiting. That refusal is not a failure:
     retry until the deadline, which is what the timeout means here.
+    A timeout raises with the pod list and recent events attached, so a
+    failed run names its stuck pods instead of leaving the reason unseen.
     """
     deadline = time.monotonic() + timeout_s
     while True:
@@ -186,6 +200,8 @@ def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
             return
         except RuntimeError as err:
             if "no matching resources found" not in str(err) or time.monotonic() >= deadline:
+                if "timed out waiting" in str(err):
+                    raise RuntimeError(f"{err}\n{_wait_diagnostics(kubeconfig, namespace)}") from err
                 raise
             time.sleep(1.0)
 
