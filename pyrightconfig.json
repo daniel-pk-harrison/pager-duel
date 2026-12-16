@@ -1,5 +1,5 @@
 {
-  "include": ["src", "tests", "gates", ".claude/hooks"],
+  "include": ["src", "shop", "tests", "gates", ".claude/hooks"],
   "pythonVersion": "3.15",
   "typeCheckingMode": "strict",
   "enableTypeIgnoreComments": false,
