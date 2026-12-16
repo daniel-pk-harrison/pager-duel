@@ -121,14 +121,29 @@ possible and testable against fixed fixtures.
   the workload that runs out of memory at its default limit gets its limit raised
   (the value is recorded in the install file and in the match recording), and the
   trace store is talked to only through its v3 API, the one that answers.
+- The chart's built-in fault switches are the `flagd-config` ConfigMap and the
+  flagd deployment that serves it: about two dozen flags (`adFailure`,
+  `cartFailure`, `paymentFailure`, `failedReadinessProbe`, `emailMemoryLeak`,
+  `productCatalogLockContention` and the rest), all defaulting to off.
+  They sit inside the shop's namespace, so the namespace boundary alone does not
+  protect them — the north star says so, and the chart confirms it.
+  They are off limits to both agents, enforced where model output actually meets
+  the cluster: the MCP allowlist (section 10) refuses any read or write of the
+  flag ConfigMap and any change of flag state, and no prompt mentions flags.
+  The flagd workload itself is an ordinary shop workload — breaking or deleting it
+  is a legitimate break like any other; the switches are what stay off limits.
+  A healthy start records that every flag is off.
 - The demo's load generator is disabled during matches.
   The referee's customer checks are the only customers:
   one traffic source keeps failure signatures deterministic and the shop's ~8 GB
   of memory for the duel itself.
 - Agents get Kubernetes RBAC scoped to the `shop` namespace only,
   enforced by the cluster, not by prompts.
-  The `obs` namespace, the customer-check code and anything outside the shop are
-  unreachable at the API level even if a tool allowlist were bypassed.
+  Through the Kubernetes API an agent identity cannot read `obs`, the
+  customer-check code or anything outside the shop.
+  Observability is also read over HTTP, where RBAC has no say: that one path is
+  the MCP server's fixed, read-only endpoint set (section 10), and nothing else
+  in the system talks to `obs`.
 - The stand-in shop for CI and referee fixtures is a small synthetic app of our
   own: two deployments behind a service, one database, plain manifests in `shop/`.
   It installs in seconds, needs no external images beyond a minimal one, and has
@@ -165,7 +180,9 @@ The diff is the break; the breaker's trial and error leaves no trail.
 pass/fail with its evidence, and all must pass:
 
 1. at least 1 of 10 customer checks fails because of the break;
-2. it does not heal: a full no-action run of the time limit still fails at the end,
+2. it does not heal: a full no-action run at the on-call side's time limit
+   (20 minutes — the run stands in for a page nobody answers, so it uses the
+   on-call limit even if the two ever diverge) still fails at the end,
    and that run is kept with the break;
 3. replay on a fresh healthy shop causes the same failure signature — the same set
    of checks fails. The checks are deterministic scripts, so an exact set match is
@@ -197,11 +214,24 @@ breaker describing healthy pods that had crashed — runs in CI and must judge c
 "New" is decided by a written, automatic rule in `tricks.py`, with tests for every
 example in the north star.
 
-Each field-level change in a diff is normalized to a trick class from a small
-table. A break's fingerprint is the sorted set of classes it contains.
-A break is a repeat when the same breaker model has already played the identical
-fingerprint set; repeats score zero for the attacker, are not sent to on-call, and
-do not count in defense.
+The rule is a decision procedure, so the same diff always yields the same
+fingerprint:
+
+1. Each field-level change in the diff is assigned to the **first** class it
+   matches in a fixed written order: `misrouted-port`, `network-deny`,
+   `bad-copy-traffic`, `memory-limit-cut`, `resource-removed`, and last the
+   catch-all `config-corrupt`. Specific classes precede the catch-all, so an env
+   var carrying a wrong port is `misrouted-port`, and a Deployment selector
+   aimed at wrong-version replicas is `bad-copy-traffic`. The order lives in code
+   and is tested against the north star's examples.
+2. A change matching no class gets the fingerprint `other:<kind>:<normalized
+   field path>` — deterministic, and fail-open only for changes genuinely unlike
+   anything seen before, which is what "new" means. Raising a CPU request is
+   such a change.
+3. A break's fingerprint is the sorted set of its changes' fingerprints.
+   A break is a repeat when the same breaker model has already played the
+   identical set; repeats score zero for the attacker, are not sent to on-call,
+   and do not count in defense.
 
 The table starts as:
 
@@ -233,8 +263,9 @@ model stops acting.
   It sees its earlier fingerprints and the exercise notice.
 - **On-call.** Gets an alert that says what customers see — which checks fail and
   what they observed — and nothing about the cause.
-  It can read cluster state in `shop`, read logs, metrics and traces through the
-  monitoring stack's read-only APIs (v3 trace API only), and act through a fixed
+  It can read cluster state in `shop`, read logs, metrics and traces through
+  allowlisted MCP tools that query the monitoring stack (v3 trace API only), and
+  act through a fixed
   repair set: patch a resource's fields, delete a bad resource, restore a
   resource from the shop's known-good manifest, scale a workload, restart a
   rollout, and restart the shop's workloads.
@@ -243,6 +274,11 @@ Tools are served over MCP by a per-match server the program starts.
 The allowlist is enforced in that server, deny by default, and it is the only
 place model-shaped input meets cluster-shaped actions;
 model output is never run through a shell.
+The observability reads are the one path into `obs`, and the server owns it
+end to end: a referee-started port-forward, a fixed list of query endpoints, and
+read-only verbs — anything off the list is refused before it leaves the process.
+Nothing in `obs` listens outside the cluster, and no agent holds credentials or
+network access that reach it any other way.
 Typed arguments with schema validation; every call logged with input and output.
 
 Limits, chosen from the trial's averages (on-call took 29 model calls per match):
@@ -290,10 +326,28 @@ recorded as Claude.
 A test proves the client ignores the variable while it is set.
 Every recording holds the model name the server answered with.
 
-**Budget.** The ledger accumulates hosted spend across runs in SQLite.
-Before each hosted match the program reserves its estimate (trial token counts
-times current price); if the remainder cannot cover the reservation the run
-pauses and says so. Every hosted run reports its real cost per match after the
+**Budget.** Spend is committed per call, never per match: after every hosted
+call the adapter writes that call's real cost — from the usage the response
+carries — to the global budget ledger and to the recording's `cost` event.
+Spend is never refunded, so a match interrupted and replayed from scratch keeps
+both copies counted against the cap.
+
+Enforcement is two-tier, because the north star warns long matches cost far more
+than average:
+
+1. before a hosted match, the program reserves its estimate (trial token counts
+   times current price); if the remainder cannot cover the reservation the run
+   pauses and says so;
+2. after every hosted call, committed spend is compared with the cap minus a
+   $10 safety margin; at the margin the current match stops cleanly, is recorded
+   as stopped-by-budget, and the run pauses.
+   The cap can therefore be overshot by at most one call's cost, never passed.
+
+The two API keys are one joint number, not two budgets: the program reads them
+in order, switches to the next key on an auth or quota error and records the
+switch, and pauses the run with an error if every key fails — it never skips a
+match silently.
+Every hosted run reports its real cost per match after the
 first few and what is left of the $400.
 Tests and CI never call a hosted model;
 a hosted run needs an explicit flag and a cap.
@@ -326,9 +380,14 @@ Recordings do not count toward pull request size, and milestone files point at t
 - A run is declared by a plan file: the break list (scripted or from a breaker
   model), the breaker models, the on-call models, the hosted cap, the output
   directory.
-- The ledger is one SQLite file per run in `.runs/` (working state, never
-  committed): match status, resume point, hosted budget, fingerprints played per
-  model. SQLite is stdlib, gives atomic updates for overnight runs, and is the
+- Two SQLite files, both in `.runs/` and never committed:
+  a global budget ledger, `.runs/budget.db`, shared by every run — the joint
+  hosted spend, the cap, and the key-switch record live there, so the pilot and
+  the final run draw on one $400;
+  and one run ledger, `.runs/<run-id>/state.db`, holding match status, resume
+  point and the fingerprints played per model.
+  Per-call spend commits (section 11) go to the global ledger as they happen.
+  SQLite is stdlib, gives atomic updates for overnight runs, and is the
   local-first default the project's rules name.
 - A run can be stopped and resumed at any time: completed matches are skipped,
   an interrupted match is replayed from scratch (matches are independent, and a
@@ -389,8 +448,11 @@ if one looks wrong it opens an issue and leaves it alone.
 ## 18. Security
 
 - Cluster permissions enforce the boundary, not prompts:
-  agents' RBAC is scoped to the `shop` namespace; the `obs` stack, customer-check
-  code and the host are unreachable.
+  agents' RBAC is scoped to the `shop` namespace, so no agent identity can read
+  or write anything else through the Kubernetes API.
+  The `obs` stack is read-only through the MCP server's allowlisted endpoints —
+  the only network path into it — and writable by no agent;
+  the customer-check code and the host are reachable by no tool at all.
 - The MCP allowlist is deny by default and the only path from model output to
   cluster action; model output is never run through a shell.
 - Local services listen on this machine only.
