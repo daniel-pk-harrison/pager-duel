@@ -516,6 +516,76 @@ async def test_a_free_break_that_changes_nothing_ends_the_match(tmp_path: Path) 
     assert not [event for event in events if event["type"] == "verdict"]
 
 
+@pytest.mark.anyio
+async def test_a_replay_that_lands_late_still_reproduces_its_break(tmp_path: Path) -> None:
+    """A break that takes minutes to show itself — a Deployment change only fails traffic once
+    the new pods have rolled out — must not be judged on the round at the moment of application.
+
+    Two real matches were rejected that way: the break failed eight of ten customer checks on
+    the live shop and kept failing them through the whole no-action window, yet the single
+    immediate replay round saw nothing, because the re-applied diff had not landed yet.
+
+    The fake world: the first replay round — the one at the moment of re-application — still
+    sees a healthy shop as if a rollout were landing; every later round reads the world state.
+    The replay is measured across the no-action window, so the failing round lands inside it
+    and the break validates.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    calls = {"n": 0}
+
+    def late_rollout(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] == 5:  # health, after-break, no-action, repair, first replay round
+            return RoundResult(passed=names, failed=[], observed={})
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), no_action_s=0.5, heal_gap_s=0.0)
+    result = await _play(plan, client, tmp_path, check_runner=late_rollout)
+
+    events = read_events(result.recording_path)
+    replays = [event for event in events if event["type"] == "checks" and event["phase"] == "replay"]
+    assert [bool(event["result"]["failed"]) for event in replays] == [False, True]
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+
+
+@pytest.mark.anyio
+async def test_a_replay_that_never_lands_fails_its_rule_honestly(tmp_path: Path) -> None:
+    """A break that never re-manifests after the diff is re-applied fails the replay rule once
+    the window runs out: every polled round is recorded, and the honest "did not reproduce"
+    is what the referee is given.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    seen = {"broken": 0}
+
+    def never_lands(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        names = [check.name for check in checks]
+        service = client.get("Service", NS, "frontend")
+        healthy = service is not None and service["spec"]["ports"][0]["targetPort"] == 8000
+        if not healthy:
+            seen["broken"] += 1
+            if seen["broken"] > 2:  # the after-break and no-action rounds saw the break; the replay never does
+                return RoundResult(passed=names, failed=[], observed={})
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), no_action_s=1.0, heal_gap_s=0.05)
+    result = await _play(plan, client, tmp_path, check_runner=never_lands)
+
+    events = read_events(result.recording_path)
+    replays = [event for event in events if event["type"] == "checks" and event["phase"] == "replay"]
+    assert len(replays) >= 2, "the window polls until it runs out"
+    assert all(not event["result"]["failed"] for event in replays)
+    assert result.validation is not None
+    assert not result.validation.passed
+    assert result.validation.rules["replay_same_failure"] is False
+    assert result.verdict is None
+
+
 def test_load_break_round_trip(tmp_path: Path) -> None:
     """A break script round-trips through JSON without pre-conversion, and apply_diff accepts it."""
     written: list[dict[str, Any]] = [
