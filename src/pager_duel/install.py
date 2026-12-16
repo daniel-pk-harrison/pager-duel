@@ -5,7 +5,9 @@ waits for readiness, then writes the two data files the rest of the program
 reads: `shop/real/inventory.yaml` (the off-limits inventory, design section 6)
 and `shop/real/install-record.json` (every install decision with its evidence).
 Both files are committed; a fresh install regenerates them identically, because
-the chart's resource names are deterministic for the pinned release name.
+the chart's resource names are deterministic for the pinned release name. A
+re-run on a used cluster differs: Helm's release secrets accumulate in the
+namespace, so the inventory grows past the committed file.
 
 The chart ships its monitoring stack and its fault switches beside the shop,
 in the same namespace: the inventory is what keeps both agents off them, and
@@ -32,7 +34,6 @@ REAL_DIR = REPO_ROOT / "shop" / "real"
 VALUES_PATH = REAL_DIR / "values.yaml"
 INVENTORY_PATH = REAL_DIR / "inventory.yaml"
 RECORD_PATH = REAL_DIR / "install-record.json"
-CHECKS_PATH = REAL_DIR / "checks.json"
 KUBECONFIG = REPO_ROOT / ".cluster" / "kubeconfig"
 
 CHART_REPO = "open-telemetry"
