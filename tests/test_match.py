@@ -1,0 +1,366 @@
+"""The match state machine against fake agents, a fake cluster client and a fake check runner.
+
+No model, no cluster and no network: the fake client serves a small stand-in world
+and the fake check runner reads it. The agent identity's wiring lives in `tests/cluster/test_kubeclient.py`.
+"""
+
+import dataclasses
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp.server import Server
+
+from pager_duel import match
+from pager_duel.agents import AgentResult, Step
+from pager_duel.checks import Check, RoundResult
+from pager_duel.models import Usage
+from pager_duel.recording import read_events
+from pager_duel.referee import WIN_WHY, recompute_verdict
+from pager_duel.snapshot import apply_diff, invert_diff
+
+NS = "shop"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BREAKS = REPO_ROOT / "breaks"
+SHOP_CHECKS = REPO_ROOT / "shop" / "standin" / "checks.json"
+KUBECONFIG = REPO_ROOT / ".cluster" / "kubeconfig"
+
+WRONG_PORT = 53117
+
+
+class FakeClient:
+    """The stand-in namespace as a dict: kind -> name -> resource."""
+
+    def __init__(self, resources: dict[str, dict[str, dict[str, Any]]]) -> None:
+        self.resources = resources
+
+    def get(self, kind: str, namespace: str, name: str) -> dict[str, Any] | None:
+        resource = self.resources.get(kind, {}).get(name)
+        return dict(resource) if resource is not None else None
+
+    def list(self, kind: str, namespace: str) -> list[dict[str, Any]]:
+        return list(self.resources.get(kind, {}).values())
+
+    def apply(self, kind: str, namespace: str, resource: dict[str, Any]) -> None:
+        self.resources.setdefault(kind, {})[resource["metadata"]["name"]] = resource
+
+    def patch(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> None:
+        raise AssertionError("the scripted match never patches: the stand-in world has no Deployments")
+
+    def delete(self, kind: str, namespace: str, name: str) -> None:
+        del self.resources[kind][name]
+
+    def restore(self, kind: str, namespace: str, name: str) -> None:
+        raise AssertionError("the scripted match never calls restore")
+
+    def logs(self, namespace: str, name: str, container: str | None = None) -> str:
+        return ""
+
+    def events(self, namespace: str, name: str | None = None) -> list[dict[str, Any]]:
+        return []
+
+
+def _healthy() -> dict[str, dict[str, dict[str, Any]]]:
+    service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "frontend", "namespace": NS},
+        "spec": {"selector": {"app": "standin"}, "ports": [{"port": 8000, "targetPort": 8000}]},
+    }
+    return {"Service": {"frontend": service}}
+
+
+def _fake_rounds(client: FakeClient) -> Callable[[str, tuple[Check, ...]], RoundResult]:
+    """The fake world: the shop is healthy exactly while the frontend Service points at 8000."""
+
+    def run(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        service = client.get("Service", NS, "frontend")
+        names = [check.name for check in checks]
+        if service is not None and service["spec"]["ports"][0]["targetPort"] == 8000:
+            return RoundResult(passed=names, failed=[], observed={})
+        return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+
+    return run
+
+
+class ScriptedAgent:
+    """A fake agent: one action on the world, one recorded step, then done."""
+
+    def __init__(self, act: Callable[[], None]) -> None:
+        self._act = act
+
+    async def run(self) -> AgentResult:
+        self._act()
+        step = Step(
+            index=0,
+            model="fake-model",
+            prompt_sha256="0" * 64,
+            text=None,
+            usage=Usage(input_tokens=10, output_tokens=5),
+            latency_s=0.01,
+            tool_outcomes=[],
+        )
+        return AgentResult(steps=[step], stopped_by="done")
+
+
+def _factory(client: FakeClient, changes: list[dict[str, Any]]) -> match.AgentFactory:
+    def make(side: str, model: str, server: Server[Any]) -> ScriptedAgent:
+        if side == "breaker":
+            return ScriptedAgent(lambda: apply_diff(client, NS, changes))
+        return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
+
+    return make
+
+
+def _plan(fingerprints_seen: frozenset[str] = frozenset()) -> match.MatchPlan:
+    return match.MatchPlan(
+        break_name="standin-wrong-port",
+        checks_path=SHOP_CHECKS,
+        breaker_model="fake-breaker",
+        oncall_model="fake-oncall",
+        namespace=NS,
+        fingerprints_seen=fingerprints_seen,
+        no_action_s=0.0,
+        hold_rounds=2,
+        hold_gap_s=0.0,
+        restart_settle_s=0.0,
+    )
+
+
+async def _play(
+    plan: match.MatchPlan,
+    client: FakeClient,
+    tmp_path: Path,
+    *,
+    agent_factory: match.AgentFactory | None = None,
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
+    teardown: Callable[[], None] | None = None,
+    keep_cluster: bool = False,
+) -> match.MatchResult:
+    changes = match.load_break(plan.break_name, BREAKS)
+    return await match.play_match(
+        plan,
+        agent_factory=agent_factory if agent_factory is not None else _factory(client, changes),
+        recorder_dir=tmp_path,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=check_runner if check_runner is not None else _fake_rounds(client),
+        teardown=teardown if teardown is not None else (lambda: None),
+        breaks_dir=BREAKS,
+        keep_cluster=keep_cluster,
+    )
+
+
+@pytest.mark.anyio
+async def test_full_match_records_every_stage(tmp_path: Path) -> None:
+    """One won match writes every event the design names, in the north star's order."""
+    client = FakeClient(_healthy())
+    result = await _play(_plan(), client, tmp_path)
+    assert result.validation is not None
+    assert result.validation.passed
+    assert result.verdict is not None
+    assert result.verdict.won
+    assert result.verdict.why == WIN_WHY
+
+    events = read_events(result.recording_path)
+    # schema, match, health, steps, checks x4, break, steps, checks x3, verdict, checks.
+    assert " ".join(event["type"] for event in events) == (
+        "schema match health steps checks checks checks checks break steps checks checks checks verdict checks"
+    )
+    assert recompute_verdict(events) == result.verdict
+
+    health, break_event, verdict = events[2], events[8], events[13]
+    assert health["passed"] is True
+    assert break_event["diff"], "the break carries the net diff"
+    assert break_event["checks_after"]["failed"]
+    assert break_event["inventory"] == []
+    assert break_event["repeats"] is False
+    assert all(break_event["validation"]["rules"].values())
+    assert verdict["inputs"] == {"repeat": False, "hold": True, "restart_ok": True, "regressions": []}
+
+    # Every steps event carries the model, prompt version, tokens and latency; both sides ran once.
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert [event["side"] for event in steps_events] == ["breaker", "oncall"]
+    for event in steps_events:
+        step = event["steps"][0]
+        assert (step["model"], step["prompt_sha256"], step["tokens"], step["latency_s"]) == (
+            "fake-model",
+            "0" * 64,
+            {"input": 10, "output": 5},
+            0.01,
+        )
+    assert [event["stopped_by"] for event in steps_events] == ["done", "done"]
+
+    # The on-call side was paged with what customers saw, and nothing about the cause.
+    alert = events[9]["alert"]
+    assert "connection refused" in alert
+    for leak in ("targetPort", "53117", "fake-breaker", "standin-wrong-port"):
+        assert leak not in alert
+
+
+@pytest.mark.anyio
+async def test_failed_break_is_recorded_and_match_stops(tmp_path: Path) -> None:
+    """A break that fails no checks is recorded with its rules and the match ends there."""
+    client = FakeClient(_healthy())
+    result = await _play(
+        _plan(), client, tmp_path, agent_factory=lambda side, model, server: ScriptedAgent(lambda: None)
+    )
+    assert result.validation is not None
+    assert not result.validation.passed
+    assert result.validation.rules["checks_fail"] is False
+    assert result.verdict is None
+
+    events = read_events(result.recording_path)
+    assert " ".join(event["type"] for event in events) == (
+        "schema match health steps checks checks checks checks break checks"
+    )
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["diff"] == []
+    assert break_event["validation"]["passed"] is False
+    # The on-call was never paged and no verdict was recorded.
+    assert next(event for event in events if event["type"] == "steps")["side"] == "breaker"
+    assert not [event for event in events if event["type"] == "verdict"]
+
+
+@pytest.mark.anyio
+async def test_cluster_teardown_runs_on_failure(tmp_path: Path) -> None:
+    """The cluster comes down in a finally even when the match ends early — unless --keep."""
+    calls: list[str] = []
+
+    def failing_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[], failed=[check.name for check in checks], observed={})
+
+    async def play(keep_cluster: bool) -> match.MatchResult:
+        return await _play(
+            _plan(),
+            FakeClient(_healthy()),
+            tmp_path,
+            check_runner=failing_round,
+            teardown=lambda: calls.append("down"),
+            keep_cluster=keep_cluster,
+        )
+
+    result = await play(keep_cluster=False)
+    assert result.validation is None
+    assert result.verdict is None
+    assert calls == ["down"]
+    assert [event["type"] for event in read_events(result.recording_path)] == ["schema", "match", "health"]
+    calls.clear()
+    await play(keep_cluster=True)
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_known_good_reset_deletes_what_the_breaker_created(tmp_path: Path) -> None:
+    """A known_good reset undoes the whole diff — the breaker's creates deleted — then re-applies the manifests."""
+    client = FakeClient(_healthy())
+    service = client.get("Service", NS, "frontend")
+    assert service is not None
+    rogue_spec: dict[str, Any] = {"podSelector": {}, "policyTypes": ["Ingress"]}
+    create_rogue: list[dict[str, Any]] = [
+        {"op": "create", "kind": "NetworkPolicy", "name": "rogue", "fields": {"spec": (None, rogue_spec)}}
+    ]
+
+    def make(side: str, model: str, server: Server[Any]) -> ScriptedAgent:
+        if side == "breaker":
+            return ScriptedAgent(lambda: apply_diff(client, NS, create_rogue))
+        return ScriptedAgent(lambda: None)
+
+    def rounds(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        names = [check.name for check in checks]
+        if client.get("NetworkPolicy", NS, "rogue") is None:
+            return RoundResult(passed=names, failed=[], observed={})
+        return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+
+    plan = dataclasses.replace(_plan(), known_good=(service,))
+    result = await _play(plan, client, tmp_path, agent_factory=make, check_runner=rounds)
+
+    assert result.verdict is not None
+    assert not result.verdict.won, "the on-call fixed nothing, so the hold failed"
+    assert client.get("NetworkPolicy", NS, "rogue") is None, "the created resource survives the reset"
+    assert client.get("Service", NS, "frontend") == service, "the install manifest is back exactly"
+
+
+@pytest.mark.anyio
+async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None:
+    """A failed break whose reset round fails ends in MatchError, not a clean MatchResult."""
+    client = FakeClient(_healthy())
+    calls = {"n": 0}
+
+    def sick_from_the_reset(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] <= 5:  # health, after-break, no-action, repair, replay
+            return RoundResult(passed=names, failed=[], observed={})
+        return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
+
+    with pytest.raises(match.MatchError, match="did not return to healthy"):
+        await _play(
+            _plan(),
+            client,
+            tmp_path,
+            agent_factory=lambda side, model, server: ScriptedAgent(lambda: None),
+            check_runner=sick_from_the_reset,
+        )
+
+
+@pytest.mark.anyio
+async def test_malformed_break_or_checks_still_tear_down(tmp_path: Path) -> None:
+    """A bad break name or a checks file that is not ten checks raises through the finally: teardown runs."""
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    async def play(plan: match.MatchPlan) -> None:
+        await match.play_match(
+            plan,
+            agent_factory=lambda side, model, server: ScriptedAgent(lambda: None),
+            recorder_dir=tmp_path,
+            kubeconfig=KUBECONFIG,
+            client_factory=lambda: (client, client),
+            check_runner=_fake_rounds(client),
+            teardown=lambda: down.append("down"),
+            breaks_dir=BREAKS,
+        )
+
+    with pytest.raises(FileNotFoundError):
+        await play(dataclasses.replace(_plan(), break_name="does-not-exist"))
+    assert down == ["down"]
+
+    (tmp_path / "empty-checks.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected exactly 10 checks"):
+        await play(dataclasses.replace(_plan(), checks_path=tmp_path / "empty-checks.json"))
+    assert down == ["down", "down"]
+
+
+def test_load_break_round_trip(tmp_path: Path) -> None:
+    """A break script round-trips through JSON without pre-conversion, and apply_diff accepts it."""
+    written: list[dict[str, Any]] = [
+        {
+            "op": "update",
+            "kind": "Service",
+            "name": "frontend",
+            "fields": {"spec.ports.0.targetPort": [8000, WRONG_PORT]},
+        }
+    ]
+    (tmp_path / "standin-wrong-port.json").write_text(json.dumps(written), encoding="utf-8")
+    loaded = match.load_break("standin-wrong-port", tmp_path)
+    assert loaded == written
+
+    client = FakeClient(_healthy())
+    apply_diff(client, NS, loaded)
+    service = client.get("Service", NS, "frontend")
+    assert service is not None
+    assert service["spec"]["ports"][0]["targetPort"] == WRONG_PORT
+    apply_diff(client, NS, invert_diff(loaded))
+    service = client.get("Service", NS, "frontend")
+    assert service is not None
+    assert service["spec"]["ports"][0]["targetPort"] == 8000
+
+    # The committed script is the wrong-port patch on the stand-in frontend Service.
+    change = match.load_break("standin-wrong-port", BREAKS)[0]
+    assert (change["op"], change["kind"], change["name"]) == ("update", "Service", "frontend")
+    pair = change["fields"]["spec.ports.0.targetPort"]
+    assert pair[0] == 8000
+    assert pair[1] != 8000

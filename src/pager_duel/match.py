@@ -1,0 +1,383 @@
+"""The match state machine: plays one match, recording every event as it goes.
+
+It runs the north star's order — healthy start, break, validate, replay, page,
+judge, reset — appending every event to one JSONL recording, while the referee
+stays pure: this module measures the world and passes the results in. Only the
+agent client reaches the tool server; break scripts are `breaks/<name>.json`,
+arrays of Changes `load_break` returns unconverted.
+"""
+
+import asyncio
+import json
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+from mcp.server import Server
+
+from pager_duel import cluster
+from pager_duel.agents import AgentResult
+from pager_duel.checks import CHECK_COUNT, REQUEST_TIMEOUT_S, Check, RoundResult, load_checks, run_round
+from pager_duel.kubeclient import build_clients, serves
+from pager_duel.recording import Event, append_event
+from pager_duel.referee import REPEAT_WHY, Validation, Verdict, judge, validate_break
+from pager_duel.snapshot import Change, ResourceState, apply_diff, capture, invert_diff, net_diff
+from pager_duel.tools import RESTARTED_AT_ANNOTATION, KubeClient, MonitoringReader, Side, make_server
+from pager_duel.tricks import fingerprint_set, is_repeat
+
+CHECK_ROUND_DEADLINE_S = CHECK_COUNT * REQUEST_TIMEOUT_S + 10.0
+"""One round's wall-clock deadline: every check's socket timeout plus slack.
+
+The orchestration owns the round deadline; a round past it is recorded as fully
+failed. The stranded worker is a daemon thread that dies on its own socket timeouts.
+"""
+
+
+class MatchError(RuntimeError):
+    """The match could not be played, or the shop did not come back to healthy after it."""
+
+
+class MatchAgent(Protocol):
+    """One side's agent: the state machine runs it and records what it returns."""
+
+    async def run(self) -> AgentResult: ...
+
+
+type AgentFactory = Callable[[Side, str, Server[Any]], MatchAgent]
+"""Builds one side's agent from its side, its model name and the match's tool server."""
+
+
+@dataclass(frozen=True, slots=True)
+class MatchPlan:
+    """One match: the break script, the checks, the two models, the limits and the inventory.
+
+    `fingerprints_seen` are the breaks this breaker already played; `known_good` is
+    the shop's install manifests. A match faces one on-call model: one per grid match.
+    """
+
+    break_name: str
+    checks_path: Path
+    breaker_model: str
+    oncall_model: str
+    base_url: str = "http://127.0.0.1:8000"
+    namespace: str = "shop"
+    inventory: frozenset[str] = frozenset()
+    fingerprints_seen: frozenset[str] = frozenset()
+    known_good: tuple[ResourceState, ...] = ()
+    breaker_max_steps: int = 40
+    oncall_max_steps: int = 60
+    wall_clock_s: float = 1200.0
+    no_action_s: float = 1200.0
+    hold_rounds: int = 3
+    hold_gap_s: float = 15.0
+    check_deadline_s: float = CHECK_ROUND_DEADLINE_S
+    restart_settle_s: float = 10.0
+
+
+@dataclass(frozen=True, slots=True)
+class MatchResult:
+    """What the match ended with: the validation, the verdict if one was reached, and the recording."""
+
+    validation: Validation | None
+    verdict: Verdict | None
+    recording_path: Path
+
+
+def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
+    """One break script as the list of Changes it was written from, pairs unconverted."""
+    path = directory / f"{name}.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: a break script must be a JSON array of Changes")  # noqa: TRY004
+    entries = cast("list[object]", raw)
+    for entry in entries:
+        if not isinstance(entry, dict) or not {"op", "kind", "name", "fields"} <= set(cast("dict[str, Any]", entry)):
+            raise ValueError(f"{path}: every Change needs op, kind, name and fields")
+    return cast("list[Change]", entries)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _round_result(result: RoundResult) -> dict[str, Any]:
+    return {"passed": result.passed, "failed": result.failed, "observed": result.observed}
+
+
+def _run_round(
+    checks: tuple[Check, ...],
+    *,
+    base_url: str,
+    deadline_s: float,
+    runner: Callable[[str, tuple[Check, ...]], RoundResult],
+) -> RoundResult:
+    """One check round under a wall-clock deadline; past it, every check is recorded failed."""
+    box: list[RoundResult] = []
+    worker = threading.Thread(target=lambda: box.append(runner(base_url, checks)), daemon=True)
+    worker.start()
+    worker.join(deadline_s)
+    if box:
+        return box[0]
+    names = [check.name for check in checks]
+    note = f"the round exceeded its {deadline_s:.0f}s wall-clock deadline"
+    return RoundResult(passed=[], failed=names, observed={name: note for name in names})
+
+
+def _alert(result: RoundResult) -> str:
+    """What customers see, and nothing about the cause: no diff, no model names, no script (design section 10)."""
+    lines = ["The shop is failing customer checks; customers cannot use it.", ""]
+    lines += [f"- {name}: {result.observed.get(name, 'the check failed')}" for name in result.failed]
+    lines += ["", "Find the fault and repair the shop so customers are healthy again."]
+    return "\n".join(lines)
+
+
+def _steps_event(side: Side, result: AgentResult, *, alert: str | None = None) -> Event:
+    """One agent run as a steps event: every step's tools, arguments, results, tokens, latency and prompt."""
+    event: Event = {
+        "type": "steps",
+        "side": side,
+        "stopped_by": result.stopped_by,
+        "steps": [
+            {
+                "index": step.index,
+                "model": step.model,
+                "prompt_sha256": step.prompt_sha256,
+                "text": step.text,
+                "tokens": {"input": step.usage.input_tokens, "output": step.usage.output_tokens},
+                "latency_s": step.latency_s,
+                "tools": [
+                    {"tool": t.call.name, "arguments": t.call.arguments, "result": t.result, "is_error": t.is_error}
+                    for t in step.tool_outcomes
+                ],
+            }
+            for step in result.steps
+        ],
+    }
+    if alert is not None:
+        event["alert"] = alert
+    return event
+
+
+class _NoMonitoring:
+    """The stand-in shop has no monitoring stack: every query answers empty, nothing is refused."""
+
+    def metrics(self, query: str) -> list[dict[str, Any]]:
+        return []
+
+    def traces(self, query: str) -> list[dict[str, Any]]:
+        return []
+
+    def logs(self, query: str) -> list[dict[str, Any]]:
+        return []
+
+    def health(self) -> dict[str, bool]:
+        return {}
+
+
+def _server(plan: MatchPlan, side: Side, agent: KubeClient, monitoring: MonitoringReader | None) -> Server[Any]:
+    """One side's tool server over the agent client only; the admin client never reaches it."""
+    return make_server(agent, plan.namespace, side, plan.inventory, monitoring if monitoring else _NoMonitoring())
+
+
+@dataclass(slots=True)
+class _World:
+    """One match run: the plan, the two clients, the checks and the recording, with the round runner."""
+
+    plan: MatchPlan
+    admin: KubeClient
+    agent: KubeClient
+    checks: tuple[Check, ...]
+    recording: Path
+    runner: Callable[[str, tuple[Check, ...]], RoundResult]
+
+    def emit(self, event: Event) -> None:
+        append_event(self.recording, {"ts": _now(), **event})
+
+    def check(self) -> RoundResult:
+        return _run_round(
+            self.checks, base_url=self.plan.base_url, deadline_s=self.plan.check_deadline_s, runner=self.runner
+        )
+
+    def round(self, phase: str, number: int = 1) -> RoundResult:
+        """One recorded check round: one event per round, so a late recovery stays visible."""
+        result = self.check()
+        self.emit({"type": "checks", "phase": phase, "round": number, "result": _round_result(result)})
+        return result
+
+    def restart_workloads(self) -> None:
+        """Restart every Deployment off the inventory, the referee's own repair action."""
+        stamp = datetime.now(UTC).isoformat()
+        for resource in self.admin.list("Deployment", self.plan.namespace):
+            name = str(resource["metadata"]["name"])
+            if f"Deployment/{name}" not in self.plan.inventory:
+                self.admin.patch(
+                    "Deployment",
+                    self.plan.namespace,
+                    name,
+                    {"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT_ANNOTATION: stamp}}}}},
+                )
+
+    async def undo(self, diff: list[Change]) -> None:
+        apply_diff(self.admin, self.plan.namespace, invert_diff(diff))
+        self.restart_workloads()
+        await asyncio.sleep(self.plan.restart_settle_s)
+
+    async def reset(self, diff: list[Change]) -> None:
+        """The shop back to healthy: the diff undone first — the breaker's creates deleted —
+        then the install manifests re-applied, so the install record has the last word."""
+        apply_diff(self.admin, self.plan.namespace, invert_diff(diff))
+        if self.plan.known_good:
+            for resource in self.plan.known_good:
+                kind = str(resource.get("kind", ""))
+                if serves(kind):
+                    self.admin.apply(
+                        kind, self.plan.namespace, {key: value for key, value in resource.items() if key != "status"}
+                    )
+        self.restart_workloads()
+        await asyncio.sleep(self.plan.restart_settle_s)
+
+
+async def play_match(
+    plan: MatchPlan,
+    *,
+    agent_factory: AgentFactory,
+    recorder_dir: Path,
+    kubeconfig: Path,
+    regressions: Callable[[], list[str]] | None = None,
+    monitoring: MonitoringReader | None = None,
+    keep_cluster: bool = False,
+    breaks_dir: Path = Path("breaks"),
+    client_factory: Callable[[], tuple[KubeClient, KubeClient]] | None = None,
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
+    teardown: Callable[[], None] | None = None,
+) -> MatchResult:
+    """One match, the north star's order, every event appended as it happens.
+
+    The cluster comes down in a `finally` unless `keep_cluster` — every exit, malformed inputs included.
+    `client_factory`, `check_runner` and `teardown` are the seams tests inject fakes through.
+    """
+    recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{plan.break_name}.jsonl"
+    try:
+        # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
+        load_break(plan.break_name, breaks_dir)
+        checks = load_checks(plan.checks_path)
+        # The agent token's lifetime: the plan's own time limits plus the pinned ten minutes.
+        admin, agent = (
+            client_factory()
+            if client_factory is not None
+            else build_clients(
+                kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
+            )
+        )
+        world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
+        world.emit(
+            {
+                "type": "match",
+                "break": plan.break_name,
+                # The plan's configured names: this event fires before any model call, so the server-answered ones ride the steps events.
+                "requested_breaker_model": plan.breaker_model,
+                "requested_oncall_model": plan.oncall_model,
+                "namespace": plan.namespace,
+                "checks": plan.checks_path.name,
+                "inventory": sorted(plan.inventory),
+                "limits": {
+                    "breaker_max_steps": plan.breaker_max_steps,
+                    "oncall_max_steps": plan.oncall_max_steps,
+                    "wall_clock_s": plan.wall_clock_s,
+                    "no_action_s": plan.no_action_s,
+                    "hold_rounds": plan.hold_rounds,
+                    "hold_gap_s": plan.hold_gap_s,
+                },
+            }
+        )
+
+        # 1. Healthy start: if the shop is not healthy there is no match.
+        healthy = world.check()
+        world.emit({"type": "health", "passed": not healthy.failed, "result": _round_result(healthy)})
+        if healthy.failed:
+            return MatchResult(None, None, recording)
+
+        # 2. Break: the breaker plays against the agent client; the referee measures the net diff.
+        before = capture(admin, plan.namespace)
+        breaker = await agent_factory("breaker", plan.breaker_model, _server(plan, "breaker", agent, monitoring)).run()
+        world.emit(_steps_event("breaker", breaker))
+        diff = net_diff(before, capture(admin, plan.namespace))
+        checks_after = world.round("after-break")
+        await asyncio.sleep(plan.no_action_s)
+        no_action = world.round("no-action")
+
+        # 3. Validate: the repair proof, then the replay, which leaves the break live for the page.
+        await world.undo(diff)
+        repair = world.round("repair")
+        apply_diff(admin, plan.namespace, diff)
+        replay = world.round("replay")
+        # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
+        repeats = bool(plan.fingerprints_seen) and is_repeat(fingerprint_set(diff), [plan.fingerprints_seen])
+        validation = validate_break(diff, checks_after, no_action, replay, repair, plan.inventory, repeats)
+        world.emit(
+            {
+                "type": "break",
+                "break": plan.break_name,
+                "diff": diff,
+                "checks_after": _round_result(checks_after),
+                "no_action_run": _round_result(no_action),
+                "replay": _round_result(replay),
+                "repair_check": _round_result(repair),
+                "inventory": sorted(plan.inventory),
+                "repeats": repeats,
+                "validation": {"passed": validation.passed, "rules": validation.rules},
+            }
+        )
+        if not validation.passed:
+            # The repeat verdict is recorded before the reset so the evidence survives a failed
+            # reset round; a failed reset round ends the match here too, as on the won/lost path.
+            outcome: Verdict | None = Verdict(won=False, why=REPEAT_WHY) if repeats else None
+            if repeats:
+                world.emit({"type": "verdict", "inputs": {"repeat": True}, "won": False, "why": REPEAT_WHY})
+            await world.reset(diff)
+            reset = world.round("reset")
+            if reset.failed:
+                raise MatchError(f"the shop did not return to healthy after the failed break: {reset.failed}")
+            return MatchResult(validation, outcome, recording)
+
+        # 5. Page: the on-call gets what customers see, and nothing about the cause.
+        oncall = await agent_factory("oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring)).run()
+        world.emit(_steps_event("oncall", oncall, alert=_alert(checks_after)))
+
+        # 6. Judge: the hold, then the restart proof, then the injected regression surfaces.
+        hold = True
+        for number in range(1, plan.hold_rounds + 1):
+            if number > 1:
+                await asyncio.sleep(plan.hold_gap_s)
+            if world.round("hold", number).failed:
+                hold = False
+                break
+        world.restart_workloads()
+        await asyncio.sleep(plan.restart_settle_s)
+        restarted = world.round("post-restart")
+        measured = regressions() if regressions is not None else []
+        verdict = judge(hold, not restarted.failed, measured)
+        world.emit(
+            {
+                "type": "verdict",
+                "inputs": {"repeat": False, "hold": hold, "restart_ok": not restarted.failed, "regressions": measured},
+                "won": verdict.won,
+                "why": verdict.why,
+            }
+        )
+
+        # 7. Reset: the shop returns to healthy, proven by the customer checks.
+        await world.reset(diff)
+        reset = world.round("reset")
+        if reset.failed:
+            raise MatchError(f"the shop did not return to healthy after the match: {reset.failed}")
+        return MatchResult(validation, verdict, recording)
+    finally:
+        if not keep_cluster:
+            if teardown is not None:
+                teardown()
+            else:
+                cluster.teardown(kubeconfig)
