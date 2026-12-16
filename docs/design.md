@@ -266,6 +266,9 @@ extra change does not make an old break look new.
      one the address points to, not the client: the host before the port, reduced
      to its first dot-separated label, because a Kubernetes service DNS name
      starts with the service name (`cart.shop.svc.cluster.local` is `cart`).
+     A raw IP address carries no service name, so its full address is the key:
+     reducing `10.0.0.5` and `10.0.0.6` to their first octet would collapse
+     two different hosts into one fingerprint.
      That is what makes a Service's wrong port and a client's wrong address one
      trick, per the north star.
      Every other class hits the changed resource itself, named by its own name:
@@ -275,6 +278,11 @@ extra change does not make an old break look new.
      label selector, a port-only rule), and two policies in one namespace can
      never share a name, so the name is a stable written rule that still tells
      any two different policies apart.
+     The cost: renaming a policy to a new name with the same rules fingerprints
+     as never seen, so an unchanged outage can score as new.
+     This loophole predates the service-hit rule, and any alternative would be
+     a heuristic, not a written rule; it stays bounded because a rename still
+     has to pass every validation rule and the checks must actually fail.
    - **Which changes play no part in the failure.**
      A change confined to `metadata.labels` or `metadata.annotations` fields
      cannot cause the outage and is left out of the break's fingerprint; a label

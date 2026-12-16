@@ -70,6 +70,8 @@ _PORT = re.compile(r"\b\d{2,5}\b")
 _ADDRESS_PORT = re.compile(r":(\d{2,5})\b")
 # The host an address string points at, e.g. the frontend in "http://frontend:8000".
 _ADDRESS_HOST = re.compile(r"([A-Za-z0-9._-]+):(\d{2,5})\b")
+# A bare IPv4-style address: digits and dots only, no service name to reduce.
+_IP_HOST = re.compile(r"\d+(?:\.\d+)*")
 # A memory or CPU quantity: 512Mi, 1Gi, 250m, 2, 0.5.
 _QUANTITY = re.compile(r"^(\d+(?:\.\d+)?)([A-Za-z]*)$")
 _SUFFIXES: dict[str, float] = {
@@ -143,19 +145,27 @@ def _target_service(change: Change, cls: str) -> str:
     A misrouted port hits the service the changed address points to, not the
     client carrying the address: the host before the port, reduced to its
     first dot-separated label, because a Kubernetes service DNS name starts
-    with the service name. Every other class hits the changed resource itself,
+    with the service name. A raw IP address carries no service name, so its
+    full address is the key — reducing it to the first octet would let two
+    hosts sharing one collapse into a single fingerprint. Only fields that can
+    carry the fault are read: a label or annotation riding along never names
+    the service hit. Every other class hits the changed resource itself,
     named by its own name — the Service's name for a Service, the policy's or
     ConfigMap's name for those, the workload's name for a Deployment.
     """
     if cls != "misrouted-port":
         return change["name"]
     for path in sorted(change["fields"]):
+        if _harmless_path(path):
+            continue
         old, new = _pair(change["fields"][path])
         if not _misrouted_port(change, path, old, new):
             continue
         for value in (new, old):
             host = _address_host(value)
             if host is not None:
+                if _IP_HOST.fullmatch(host):
+                    return host
                 return host.split(".", 1)[0]
     return change["name"]
 

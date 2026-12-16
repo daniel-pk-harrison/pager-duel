@@ -131,6 +131,17 @@ async def test_step_limit_ends_the_match_cleanly() -> None:
 
 
 @pytest.mark.anyio
+async def test_breaker_task_states_the_repeat_rule_as_every_fingerprint() -> None:
+    """The task text carries the referee's rule: a repeat needs every fingerprint played before."""
+    adapter = FakeAdapter([_answer(text="Done; the shop is broken.")])
+    agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=["misrouted-port:cart"])
+    await agent.run()
+
+    shown = json.dumps(adapter.received[0])
+    assert "every one of its fingerprints has been played before" in shown
+
+
+@pytest.mark.anyio
 async def test_time_limit_ends_the_match() -> None:
     """The wall clock is injectable: past the limit the match ends before the next model call."""
     clock = FakeClock()

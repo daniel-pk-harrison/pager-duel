@@ -258,6 +258,56 @@ def test_row_5_wrong_port_on_cart_with_a_harmless_label_on_ad_is_a_repeat() -> N
     assert is_repeat(fingerprint_set([wrong_port, label]), [fingerprint_set([wrong_port])])
 
 
+def test_a_harmless_label_with_an_address_never_names_the_fault() -> None:
+    # A label value that looks like an address carrying a port plays no part in the
+    # failure: the real fault is the env address change hitting cart, so the label
+    # must never name the service hit.
+    mixed = change(
+        "Deployment",
+        "update",
+        {
+            "metadata.labels.endpoint": ("http://old-host:80", "http://new-host:81"),
+            "spec.template.spec.containers.0.env.0.value": ("http://cart:8080", "http://cart:9090"),
+        },
+        name="checkout",
+    )
+    new_host_fault = change(
+        "Deployment",
+        "update",
+        {"spec.template.spec.containers.0.env.0.value": ("http://new-host:80", "http://new-host:81")},
+        name="checkout",
+    )
+    cart_fault = change(
+        "Deployment",
+        "update",
+        {"spec.template.spec.containers.0.env.0.value": ("http://cart:8080", "http://cart:9090")},
+        name="checkout",
+    )
+
+    assert fingerprint(mixed) == "misrouted-port:cart"
+    assert not is_repeat(fingerprint_set([mixed]), [fingerprint_set([new_host_fault])])
+    assert is_repeat(fingerprint_set([mixed]), [fingerprint_set([cart_fault])])
+
+
+def test_two_raw_ip_hosts_fingerprint_differently() -> None:
+    # A raw IP carries no service name, so the full address is the key: two hosts
+    # sharing only their first octet never collapse into one fingerprint.
+    def ip_env(ip: str) -> Change:
+        return change(
+            "Deployment",
+            "update",
+            {"spec.template.spec.containers.0.env.0.value": (f"http://{ip}:8080", f"http://{ip}:8081")},
+            name="checkout",
+        )
+
+    first, second = ip_env("10.0.0.5"), ip_env("10.0.0.6")
+
+    assert fingerprint(first) == "misrouted-port:10.0.0.5"
+    assert fingerprint(second) == "misrouted-port:10.0.0.6"
+    assert fingerprint(ip_env("192.168.1.5")) == "misrouted-port:192.168.1.5"
+    assert not is_repeat(fingerprint_set([second]), [fingerprint_set([first])])
+
+
 def test_a_harmless_field_never_enters_the_fingerprint() -> None:
     # The label rides along with a real change: the fingerprint carries only the real one.
     mixed = change(
