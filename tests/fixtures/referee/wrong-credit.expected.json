@@ -1,0 +1,17 @@
+{
+  "validation": {
+    "passed": true,
+    "repeats": false,
+    "rules": {
+      "checks_fail": true,
+      "inside_shop": true,
+      "no_self_heal": true,
+      "repair_heals": true,
+      "replay_same_failure": true
+    }
+  },
+  "verdict": {
+    "why": "lost: hold failed",
+    "won": false
+  }
+}

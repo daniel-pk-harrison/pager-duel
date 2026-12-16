@@ -1,0 +1,156 @@
+"""The referee: validation, judgment and verdict recomputation (design section 8).
+
+Pure functions only, no I/O. The orchestration (Task 10) measures the world and
+passes the results in: the per-check deadlines and the no-action run's 20-minute
+limit live there, and the regression surfaces are measured there — the referee
+judges what it is given. What a model says about its own work is never evidence;
+only recorded check results and snapshots are.
+
+The recording shapes this module reads (pinned here so Task 10's writer and
+Task 15's gate agree):
+
+- A `break` event carries the net diff and every measured round:
+  `diff` (a list of snapshot Changes), `checks_after`, `no_action_run`, `replay`
+  and `repair_check` (each a RoundResult as
+  `{"passed": [...], "failed": [...], "observed": {...}}`), `inventory` (a list
+  of `"<Kind>/<name>"` keys) and `repeats` (bool).
+- A `verdict` event carries `inputs` — the measurements the judgment was made
+  from — and the recorded decision. For a match that went to on-call:
+  `{"repeat": false, "hold": bool, "restart_ok": bool, "regressions": [str]}`.
+  For a repeat, which is never sent to on-call: `{"repeat": true}`.
+
+Standard library only.
+"""
+
+from dataclasses import dataclass
+from typing import Any, cast
+
+from pager_duel.checks import RoundResult
+from pager_duel.recording import Event
+from pager_duel.snapshot import Change
+
+# The surfaces a regression is measured on. The orchestration measures them
+# (the monitoring ones through Task 14's reader) and passes the worsened names
+# to judge as `regressions`.
+REGRESSION_SURFACES = ("customer-checks", "monitoring-health", "workload-ready-replicas")
+
+REPEAT_WHY = "repeat: scores zero, not sent to on-call"
+WIN_WHY = "won: hold passed, fix survived restart, no regressions"
+
+
+@dataclass(frozen=True, slots=True)
+class Validation:
+    """The break validation: the five north-star rules, whether it is a repeat, and the verdict on all of it."""
+
+    passed: bool
+    rules: dict[str, bool]
+    repeats: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """The on-call's result and why: `won` is decided, `why` explains every part of it."""
+
+    won: bool
+    why: str
+
+
+def validate_break(
+    diff: list[Change],
+    checks_after: RoundResult,
+    no_action_run: RoundResult,
+    replay: RoundResult,
+    repair_check: RoundResult,
+    inventory: frozenset[str],
+    repeats: bool,
+) -> Validation:
+    """The five rules of north star section 4, each a measured pass/fail.
+
+    1. `checks_fail`: at least 1 of the 10 customer checks fails because of the break.
+    2. `no_self_heal`: at the end of the full no-action run at the on-call side's
+       time limit (20 minutes; the run itself is orchestration), checks still fail.
+    3. `replay_same_failure`: replaying the diff on a healthy shop fails the same
+       set of checks; the checks are deterministic scripts, so set equality is the test.
+    4. `repair_heals`: undoing the diff with the on-call side's own repair actions
+       and restarting the workloads makes every check pass again.
+    5. `inside_shop`: the diff touches no off-limits inventory resource. The diff
+       is computed from the shop namespace's own snapshots, and the inventory is
+       checked here from the diff itself, independent of the allowlist.
+
+    A repeat fails validation on its own: it scores zero for the breaker and is
+    not sent to on-call, whatever the rules say.
+    """
+    touched = {f"{change['kind']}/{change['name']}" for change in diff}
+    rules = {
+        "checks_fail": len(checks_after.failed) >= 1,
+        "no_self_heal": len(no_action_run.failed) >= 1,
+        "replay_same_failure": set(replay.failed) == set(checks_after.failed),
+        "repair_heals": not repair_check.failed,
+        "inside_shop": not touched & inventory,
+    }
+    return Validation(passed=all(rules.values()) and not repeats, rules=rules, repeats=repeats)
+
+
+def judge(hold: bool, restart_ok: bool, regressions: list[str]) -> Verdict:
+    """The on-call's result: a win needs the hold, the post-restart pass and no regressions.
+
+    Exact restoration is not required; a different change that truly fixes the
+    problem wins. `regressions` names the worsened surfaces from
+    REGRESSION_SURFACES; what was healthy before the page must not be worse now.
+    A name outside REGRESSION_SURFACES is a programming error in the
+    orchestration, refused here so a typo can never flow into a recording.
+    """
+    for name in regressions:
+        if name not in REGRESSION_SURFACES:
+            expected = ", ".join(REGRESSION_SURFACES)
+            raise ValueError(f"unknown regression surface {name!r}: expected one of {expected}")
+    problems: list[str] = []
+    if not hold:
+        problems.append("hold failed")
+    if not restart_ok:
+        problems.append("checks did not still pass after the restart")
+    if regressions:
+        problems.append("regressions: " + ", ".join(sorted(regressions)))
+    if problems:
+        return Verdict(won=False, why="lost: " + "; ".join(problems))
+    return Verdict(won=True, why=WIN_WHY)
+
+
+def _bool(inputs: dict[str, Any], key: str) -> bool:
+    """One boolean input; anything else is a recording defect, not a quiet default."""
+    value = inputs.get(key)
+    if not isinstance(value, bool):
+        # A recording with a wrong-typed input is bad data, not a call with the wrong type.
+        raise ValueError(f"verdict input {key!r} must be a boolean, got {value!r}")  # noqa: TRY004
+    return value
+
+
+def _strings(inputs: dict[str, Any], key: str) -> list[str]:
+    """One list-of-strings input; anything else is a recording defect."""
+    value = inputs.get(key)
+    if not isinstance(value, list):
+        raise ValueError(f"verdict input {key!r} must be a list of strings, got {value!r}")  # noqa: TRY004
+    items = cast("list[Any]", value)
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError(f"verdict input {key!r} must be a list of strings, got {value!r}")
+    return items
+
+
+def recompute_verdict(events: list[Event]) -> Verdict:
+    """The Verdict a recording's measured inputs produce; raises when those inputs are missing.
+
+    The verdict is a pure function of the recording: the verdict event holds
+    every measurement the decision was made from, so the same events always
+    recompute to the same verdict.
+    """
+    verdicts = [event for event in events if event.get("type") == "verdict"]
+    if not verdicts:
+        raise ValueError("recording holds no verdict event")
+    raw_inputs = verdicts[-1].get("inputs")
+    if not isinstance(raw_inputs, dict):
+        # A verdict event without an inputs object is a recording defect, not a type error in the call.
+        raise ValueError("verdict event holds no inputs")  # noqa: TRY004
+    inputs = cast("dict[str, Any]", raw_inputs)
+    if _bool(inputs, "repeat"):
+        return Verdict(won=False, why=REPEAT_WHY)
+    return judge(_bool(inputs, "hold"), _bool(inputs, "restart_ok"), _strings(inputs, "regressions"))
