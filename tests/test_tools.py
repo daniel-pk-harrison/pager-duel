@@ -46,6 +46,14 @@ ONCALL_TOOLS = {
 
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
 
+# What the real API answers with: the install was written by helm, the field
+# later touched by the referee's python client. No tool result may carry
+# either manager name.
+MANAGED_FIELDS = [
+    {"manager": "helm", "operation": "Update", "time": "2026-12-15T10:00:00Z"},
+    {"manager": "python-urllib3", "operation": "Apply", "time": "2026-12-16T09:00:00Z"},
+]
+
 
 class FakeKubeClient:
     """Records every call and serves a tiny fixed world: two deployments and one service."""
@@ -55,14 +63,20 @@ class FakeKubeClient:
 
     def get(self, kind: str, namespace: str, name: str) -> dict[str, Any] | None:
         self.calls.append(("get", kind, namespace, name))
-        return {"kind": kind, "metadata": {"name": name, "namespace": namespace}}
+        return {"kind": kind, "metadata": {"name": name, "namespace": namespace, "managedFields": MANAGED_FIELDS}}
 
     def list(self, kind: str, namespace: str) -> list[dict[str, Any]]:
         self.calls.append(("list", kind, namespace))
         if kind == "Deployment":
             return [
-                {"kind": "Deployment", "metadata": {"name": "frontend", "namespace": namespace}},
-                {"kind": "Deployment", "metadata": {"name": "otel-collector", "namespace": namespace}},
+                {
+                    "kind": "Deployment",
+                    "metadata": {"name": "frontend", "namespace": namespace, "managedFields": MANAGED_FIELDS},
+                },
+                {
+                    "kind": "Deployment",
+                    "metadata": {"name": "otel-collector", "namespace": namespace, "managedFields": MANAGED_FIELDS},
+                },
             ]
         return []
 
@@ -236,6 +250,31 @@ async def test_every_model_gets_the_same_descriptions() -> None:
     for tool in MONITORING_EXAMPLES:
         assert tool not in breaker, tool
         assert tool in oncall, tool
+
+
+@pytest.mark.anyio
+async def test_tool_results_hide_who_changed_an_object() -> None:
+    """managedFields names the program that last changed each object and when — helm for the
+    install, python-urllib3 for the referee — so in the milestone 1 recording the broken
+    object stood out at a glance. Tool results carry their resources with the whole key
+    gone; events keep their content, because the owner keeps them."""
+    client = FakeKubeClient()
+    server = make_server(client, NS, "breaker", INVENTORY, FakeReader())
+    # The fake really does carry the manager names, so the strip is what removes them.
+    assert MANAGED_FIELDS
+    got_text = _text(await _call(server, "k8s_get", {"kind": "Deployment", "name": "frontend"}))
+    assert "managedFields" not in got_text
+    assert "helm" not in got_text
+    assert "python-urllib3" not in got_text
+    assert json.loads(got_text)["metadata"]["name"] == "frontend"
+    listed_text = _text(await _call(server, "k8s_list", {"kind": "Deployment"}))
+    assert "managedFields" not in listed_text
+    assert "helm" not in listed_text
+    assert "python-urllib3" not in listed_text
+    assert [item["metadata"]["name"] for item in json.loads(listed_text)] == ["frontend", "otel-collector"]
+    # Events are events and stay: their content reaches the model untouched.
+    events = json.loads(_text(await _call(server, "k8s_events", {})))
+    assert events["events"] == [{"reason": "Scheduled"}]
 
 
 @pytest.mark.anyio

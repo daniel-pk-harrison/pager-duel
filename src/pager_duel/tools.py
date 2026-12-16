@@ -20,6 +20,7 @@ agents' step records, and these logs are the server-side audit of the same calls
 """
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -209,6 +210,24 @@ def _check_endpoint(tool: str, query: str) -> None:
         )
 
 
+def _hide_managers(payload: ToolResult) -> ToolResult:
+    """A deep copy of a resource or list of resources with metadata.managedFields removed.
+
+    managedFields names the program that last changed each object and when: the
+    install shows as helm and the referee's writes as python-urllib3, so the
+    broken object stands out to a model reading it. The referee's own diff
+    already treats the key as noise (snapshot.NOISE_METADATA); tool results
+    carry the resources with the same key gone. Nothing else is stripped.
+    """
+    stripped = copy.deepcopy(payload)
+    items = stripped if isinstance(stripped, list) else [stripped]
+    for item in items:
+        metadata: dict[str, Any] | None = item.get("metadata")
+        if isinstance(metadata, dict):
+            metadata.pop("managedFields", None)
+    return stripped
+
+
 def _query(arguments: dict[str, Any], tool: str) -> str:
     query = _str(_need(arguments, "query"))
     _check_endpoint(tool, query)
@@ -239,12 +258,12 @@ class _Toolbox:
         resource = self._client.get(kind, self._namespace, name)
         if resource is None:
             raise _Refused(f"no {kind}/{name} in {self._namespace}")
-        return resource
+        return _hide_managers(resource)
 
     def k8s_list(self, arguments: dict[str, Any]) -> ToolResult:
         kind = _str(_need(arguments, "kind"))
         _check_kind(kind)
-        return self._client.list(kind, self._namespace)
+        return _hide_managers(self._client.list(kind, self._namespace))
 
     def k8s_apply(self, arguments: dict[str, Any]) -> ToolResult:
         resource = _need(arguments, "resource")
