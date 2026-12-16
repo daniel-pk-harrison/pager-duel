@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from pager_duel.models import LocalOpenAIAdapter, ModelCallError, ToolSpec, Usage
+from pager_duel.models import LocalOpenAIAdapter, ModelAdapter, ModelCallError, ToolSpec, Usage
 
 MODEL = "qwen4-35b"
 
@@ -17,8 +17,11 @@ SCRIPTED: list[tuple[int, dict[str, str], object]] = []
 REQUESTS: list[dict[str, Any]] = []
 SCRIPT_LOCK = threading.Lock()
 
-HANG = object()
+HANG = sentinel("HANG")
 """A scripted payload that makes the server hold the connection open, so the client times out."""
+
+_ADAPTER_SATISFIES_THE_PROTOCOL: ModelAdapter = LocalOpenAIAdapter("http://127.0.0.1:1", MODEL)
+"""A type-check-only pin: pyright fails here if the adapter ever drifts from the protocol."""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -75,7 +78,10 @@ def fake_server() -> Iterator[str]:
 
 
 def completion(
-    text: str | None = None, tool_calls: list[dict[str, Any]] | None = None, usage: dict[str, int] | None = None
+    text: str | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """One OpenAI-style chat completion body."""
     message: dict[str, Any] = {"content": text}
@@ -84,6 +90,8 @@ def completion(
     body: dict[str, Any] = {"choices": [{"message": message}]}
     if usage is not None:
         body["usage"] = usage
+    if model is not None:
+        body["model"] = model
     return body
 
 
@@ -111,6 +119,7 @@ def test_retry_gives_up_after_max_retries(fake_server: str) -> None:
     with pytest.raises(ModelCallError):
         adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
     assert len(REQUESTS) == 4
+    assert slept == [1.0, 2.0, 4.0]
 
 
 def test_no_retry_on_400(fake_server: str) -> None:
@@ -122,10 +131,15 @@ def test_no_retry_on_400(fake_server: str) -> None:
 
 
 def test_timeout_raises(fake_server: str) -> None:
-    script(200, HANG)
+    """Every attempt hangs; each one must time out and be retried, and the whole call must stay near 4x0.3 s."""
+    for _ in range(4):
+        script(200, HANG)
     adapter = LocalOpenAIAdapter(fake_server, MODEL, timeout_s=0.3, sleep=lambda seconds: None)
+    started = time.monotonic()
     with pytest.raises(ModelCallError):
         adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert len(REQUESTS) == 4
+    assert time.monotonic() - started < 5.0
 
 
 def test_usage_is_returned_for_cost_tracking(fake_server: str) -> None:
@@ -166,3 +180,58 @@ def test_tools_are_sent_in_the_openai_shape(fake_server: str) -> None:
             "function": {"name": "k8s_list", "description": "List resources", "parameters": {"type": "object"}},
         }
     ]
+
+
+def test_empty_tool_list_is_omitted_from_the_request(fake_server: str) -> None:
+    script(200, completion(text="ok"))
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert "tools" not in REQUESTS[0]["body"]
+
+
+def test_result_holds_the_model_name_the_server_answered_with(fake_server: str) -> None:
+    script(200, completion(text="hi", model="some-other-model"))
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    result = adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert result.model == "some-other-model"
+
+
+def test_result_falls_back_to_the_requested_model_when_the_server_names_none(fake_server: str) -> None:
+    script(200, completion(text="hi"))
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    result = adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert result.model == MODEL
+
+
+def test_retry_after_is_capped(fake_server: str) -> None:
+    script(429, None, {"Retry-After": "86400"})
+    script(200, completion(text="ok"))
+    slept: list[float] = []
+    adapter = LocalOpenAIAdapter(fake_server, MODEL, sleep=slept.append)
+    adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert slept == [60.0]
+
+
+def test_max_retries_is_clamped_at_zero(fake_server: str) -> None:
+    script(429, None)
+    adapter = LocalOpenAIAdapter(fake_server, MODEL, max_retries=-1, sleep=lambda seconds: None)
+    with pytest.raises(ModelCallError):
+        adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    assert len(REQUESTS) == 1
+
+
+def test_tool_call_arguments_that_are_not_a_string_are_a_model_call_error(fake_server: str) -> None:
+    script(
+        200,
+        completion(tool_calls=[{"id": "c1", "function": {"name": "k8s_list", "arguments": {"kind": "Deployment"}}}]),
+    )
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    with pytest.raises(ModelCallError):
+        adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+
+
+def test_usage_that_is_not_a_number_is_a_model_call_error(fake_server: str) -> None:
+    script(200, completion(text="hi", usage={"prompt_tokens": None}))
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    with pytest.raises(ModelCallError):
+        adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
