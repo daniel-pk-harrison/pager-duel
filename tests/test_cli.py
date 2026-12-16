@@ -7,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from mcp.server import Server
 
-from pager_duel import cli
+from pager_duel import cli, match
 from pager_duel.checks import Check, Expect
 
 
@@ -155,6 +156,54 @@ def test_the_committed_inventory_passes_the_matches_validation(monkeypatch: pyte
     monkeypatch.setattr(cli.match, "play_match", stand_in_match)
     code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--shop", "real", "--keep"])
     assert code == 0
+
+
+def test_the_free_agent_factory_builds_the_two_real_agents() -> None:
+    """The free match's factory: the breaker side is a real BreakerAgent, the on-call side an OncallAgent,
+    as the scripted match's on-call is — no script is applied by either."""
+    plan = match.MatchPlan(
+        break_name=None,
+        checks_path=Path("checks.json"),
+        breaker_model=cli.LOCAL_MODEL,
+        oncall_model=cli.LOCAL_MODEL,
+        fingerprints_seen=frozenset({"network-deny:backend-quarantine"}),
+        breaker_max_steps=7,
+        wall_clock_s=60.0,
+    )
+    server: Server[object] = Server("test")
+    factory = cli._free_agent_factory(plan)
+    assert isinstance(factory.make("breaker", cli.LOCAL_MODEL, server, ""), cli.BreakerAgent)
+    assert isinstance(factory.make("oncall", cli.LOCAL_MODEL, server, "the alert"), cli.OncallAgent)
+
+
+def test_omitting_break_plays_a_free_match_with_the_local_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Omitting --break makes the breaker a model that invents its own break: no script load,
+    breaker_model is the local model, and the plan reaches play_match with break_name=None."""
+    monkeypatch.setattr(cli.cluster, "cluster_up", _noop)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _noop)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _noop)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
+    monkeypatch.setattr(cli, "capture", _no_manifests)
+
+    def no_script_load(*args: object, **kwargs: object) -> None:
+        pytest.fail("a free match loaded a break script")
+
+    monkeypatch.setattr(cli.match, "load_break", no_script_load)
+
+    plans: list[match.MatchPlan] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+    assert cli.main(["match", "--on-call", "qwen4-35b", "--keep"]) == 0
+    assert len(plans) == 1
+    assert plans[0].break_name is None
+    assert plans[0].breaker_model == cli.LOCAL_MODEL
 
 
 def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:
