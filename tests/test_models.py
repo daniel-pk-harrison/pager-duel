@@ -1,4 +1,5 @@
-"""The local OpenAI-style adapter against a fake HTTP server on loopback; no hosted model is ever called."""
+"""The model adapters: the local one against a fake HTTP server on loopback, the hosted one against an
+`httpx.MockTransport` the test owns; no hosted model is ever called."""
 
 import json
 import threading
@@ -7,11 +8,22 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx
 import pytest
 
-from pager_duel.models import LocalOpenAIAdapter, ModelAdapter, ModelCallError, ToolSpec, Usage
+from pager_duel.models import (
+    HostedAnthropicAdapter,
+    HostedKeyError,
+    LocalOpenAIAdapter,
+    ModelAdapter,
+    ModelCallError,
+    ToolSpec,
+    Usage,
+)
 
 MODEL = "qwen4-35b"
+HOSTED_KEY = "sk-ant-test-key-not-real"
+"""A synthetic key: every hosted test answers its own requests, so this is never a credential."""
 
 SCRIPTED: list[tuple[int, dict[str, str], object]] = []
 REQUESTS: list[dict[str, Any]] = []
@@ -22,6 +34,9 @@ HANG = sentinel("HANG")
 
 _ADAPTER_SATISFIES_THE_PROTOCOL: ModelAdapter = LocalOpenAIAdapter("http://127.0.0.1:1", MODEL)
 """A type-check-only pin: pyright fails here if the adapter ever drifts from the protocol."""
+
+_HOSTED_SATISFIES_THE_PROTOCOL: ModelAdapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-opus-5-5")
+"""The same pin for the hosted adapter."""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -235,3 +250,227 @@ def test_usage_that_is_not_a_number_is_a_model_call_error(fake_server: str) -> N
     adapter = LocalOpenAIAdapter(fake_server, MODEL)
     with pytest.raises(ModelCallError):
         adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+
+
+def anthropic_message(
+    content: list[dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
+    *,
+    stop_reason: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """One Anthropic Messages body; the defaults are a plain text answer."""
+    body: dict[str, Any] = {"content": content if content is not None else [{"type": "text", "text": "hi"}]}
+    if usage is not None:
+        body["usage"] = usage
+    if stop_reason is not None:
+        body["stop_reason"] = stop_reason
+    if model is not None:
+        body["model"] = model
+    return body
+
+
+def hosted_transport(
+    *responses: tuple[int, object, dict[str, str]],
+) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    """A transport serving the scripted (status, payload, headers) responses in order and recording what arrived."""
+    captured: list[httpx.Request] = []
+    queue = list(responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        status, payload, headers = queue.pop(0)
+        return httpx.Response(status, json=payload, headers=headers)
+
+    return httpx.MockTransport(handler), captured
+
+
+def test_the_hosted_adapter_ignores_the_base_url_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9932")
+    transport, captured = hosted_transport((200, anthropic_message(), {}))
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+    adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert str(captured[0].url) == "https://api.anthropic.com/v1/messages"
+    assert captured[0].headers["x-api-key"] == HOSTED_KEY
+    assert captured[0].headers["anthropic-version"] == "2026-10-21"
+
+
+def test_the_hosted_adapter_converts_the_openai_shaped_messages() -> None:
+    transport, captured = hosted_transport((200, anthropic_message(), {}))
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+    spec = ToolSpec(name="k8s_list", description="List resources", input_schema={"type": "object"})
+    adapter.complete(
+        [
+            {"role": "system", "content": "You are on call."},
+            {"role": "system", "content": "Be terse."},
+            {"role": "user", "content": "check the shop"},
+            {
+                "role": "assistant",
+                "content": "looking",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "k8s_list", "arguments": '{"kind": "Deployment"}'},
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "k8s_list", "arguments": '{"namespace": "shop"}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "2 deployments"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "no pods"},
+        ],
+        [spec],
+    )
+    assert json.loads(captured[0].content) == {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 16000,
+        "stream": False,
+        "system": [
+            {"type": "text", "text": "You are on call.\n\nBe terse.", "cache_control": {"type": "ephemeral"}},
+        ],
+        "messages": [
+            {"role": "user", "content": "check the shop"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "looking"},
+                    {"type": "tool_use", "id": "call_1", "name": "k8s_list", "input": {"kind": "Deployment"}},
+                    {"type": "tool_use", "id": "call_2", "name": "k8s_list", "input": {"namespace": "shop"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "2 deployments"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_2",
+                        "content": "no pods",
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                ],
+            },
+        ],
+        "tools": [{"name": "k8s_list", "description": "List resources", "input_schema": {"type": "object"}}],
+    }
+
+
+def test_the_history_breakpoint_is_on_the_last_message() -> None:
+    transport, captured = hosted_transport((200, anthropic_message(), {}))
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+    adapter.complete(
+        [
+            {"role": "system", "content": "You are on call."},
+            {"role": "user", "content": "check the shop"},
+        ],
+        [],
+    )
+    body = json.loads(captured[0].content)
+    assert body["messages"][-1] == {
+        "role": "user",
+        "content": [{"type": "text", "text": "check the shop", "cache_control": {"type": "ephemeral"}}],
+    }
+    assert json.dumps(body).count("ephemeral") == 2
+
+
+def test_the_hosted_adapter_prices_a_call_from_the_usage() -> None:
+    transport, _captured = hosted_transport(
+        (
+            200,
+            anthropic_message(
+                usage={
+                    "input_tokens": 1000,
+                    "cache_creation_input_tokens": 2000,
+                    "cache_read_input_tokens": 300000,
+                    "output_tokens": 500,
+                }
+            ),
+            {},
+        )
+    )
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+    result = adapter.complete([{"role": "user", "content": "hi"}], [])
+    expected = (1000 * 2.0 + 2000 * 2.5 + 300000 * 0.10 + 500 * 10.0) / 1e6
+    assert result.usage.cost_usd == pytest.approx(expected, abs=1e-10)
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (1000, 500)
+    assert result.usage.cache_read_input_tokens == 300000
+    assert result.usage.cache_creation_input_tokens == 2000
+
+
+def test_an_auth_or_credit_failure_is_a_key_error() -> None:
+    for status, payload in (
+        (401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}}),
+        (403, {"type": "error", "error": {"type": "permission_error", "message": "no access"}}),
+        (400, {"type": "error", "error": {"type": "credit_exhausted", "message": "credit too low"}}),
+    ):
+        transport, captured = hosted_transport((status, payload, {}))
+        adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+        with pytest.raises(HostedKeyError) as raised:
+            adapter.complete([{"role": "user", "content": "hi"}], [])
+        assert len(captured) == 1
+        assert HOSTED_KEY not in str(raised.value)
+    transport, captured = hosted_transport(
+        (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "bad model"}}, {})
+    )
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport)
+    with pytest.raises(ModelCallError) as raised:
+        adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert not isinstance(raised.value, HostedKeyError)
+    assert len(captured) == 1
+    assert HOSTED_KEY not in str(raised.value)
+
+
+def test_a_rate_limited_call_is_retried_and_then_answered() -> None:
+    transport, captured = hosted_transport(
+        (429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, {"Retry-After": "2"}),
+        (200, anthropic_message(), {}),
+    )
+    slept: list[float] = []
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport, sleep=slept.append)
+    result = adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert result.text == "hi"
+    assert len(captured) == 2
+    assert slept == [2.0]
+    exhausted: list[tuple[int, object, dict[str, str]]] = [(429, None, {})] * 4
+    transport, captured = hosted_transport(*exhausted)
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport, sleep=lambda seconds: None)
+    with pytest.raises(ModelCallError):
+        adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert len(captured) == 4
+
+
+def test_the_stop_reason_and_answered_model_ride_the_result() -> None:
+    transport, _captured = hosted_transport(
+        (
+            200,
+            anthropic_message(
+                content=[
+                    {"type": "text", "text": "I cannot"},
+                    {"type": "text", "text": " help with that."},
+                    {"type": "tool_use", "id": "tu_1", "name": "k8s_list", "input": {"kind": "Deployment"}},
+                ],
+                usage={"input_tokens": 10, "output_tokens": 20},
+                stop_reason="refusal",
+                model="claude-opus-5-5-20260101",
+            ),
+            {},
+        )
+    )
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-opus-5-5", transport=transport)
+    result = adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert result.stop_reason == "refusal"
+    assert result.model == "claude-opus-5-5-20260101"
+    assert result.text == "I cannot help with that."
+    assert [(call.id, call.name, call.arguments) for call in result.tool_calls] == [
+        ("tu_1", "k8s_list", {"kind": "Deployment"})
+    ]
+    assert result.usage.cost_usd == pytest.approx((10 * 4.0 + 20 * 20.0) / 1e6, abs=1e-10)
+
+
+def test_an_unpriced_model_is_refused_at_construction() -> None:
+    with pytest.raises(ModelCallError, match="no hosted price"):
+        HostedAnthropicAdapter(HOSTED_KEY, "claude-nobody-heard-of-it")
