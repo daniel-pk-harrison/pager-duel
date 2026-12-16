@@ -246,7 +246,10 @@ breaker describing healthy pods that had crashed — runs in CI and must judge c
 example in the north star.
 
 The rule is a decision procedure, so the same diff always yields the same
-fingerprint:
+fingerprint.
+Each fingerprint names both the type of fault and the service it hits, so a
+breaker does not run out of simple new faults after six plays, and a harmless
+extra change does not make an old break look new.
 
 1. Each field-level change in the diff is assigned to the **first** class it
    matches in a fixed written order: `misrouted-port`, `network-deny`,
@@ -255,14 +258,48 @@ fingerprint:
    var carrying a wrong port is `misrouted-port`, and a Deployment selector
    aimed at wrong-version replicas is `bad-copy-traffic`. The order lives in code
    and is tested against the north star's examples.
-2. A change matching no class gets the fingerprint `other:<kind>:<normalized
-   field path>` — deterministic, and fail-open only for changes genuinely unlike
-   anything seen before, which is what "new" means. Raising a CPU request is
-   such a change.
-3. A break's fingerprint is the sorted set of its changes' fingerprints.
-   A break is a repeat when the same breaker model has already played the
-   identical set; repeats score zero for the attacker, are not sent to on-call,
+2. Every fingerprint carries the service the fault hits, as `<class>:<service>`.
+   A change matching no class gets `other:<service>:<kind>:<field path>`, joined
+   by commas in sorted order. Three decisions, each deterministic:
+   - **Which service a change hits.**
+     For a misrouted port carried in an address string, the hit service is the
+     one the address points to, not the client: the host before the port, reduced
+     to its first dot-separated label, because a Kubernetes service DNS name
+     starts with the service name (`cart.shop.svc.cluster.local` is `cart`).
+     A raw IP address carries no service name, so its full address is the key:
+     reducing `10.0.0.5` and `10.0.0.6` to their first octet would collapse
+     two different hosts into one fingerprint.
+     That is what makes a Service's wrong port and a client's wrong address one
+     trick, per the north star.
+     Every other class hits the changed resource itself, named by its own name:
+     the Service's name for a Service, the workload's name for a Deployment.
+     For a NetworkPolicy or ConfigMap it is the policy's or the ConfigMap's own
+     name: a denied destination is often not nameable at all (an IP block, a
+     label selector, a port-only rule), and two policies in one namespace can
+     never share a name, so the name is a stable written rule that still tells
+     any two different policies apart.
+     The cost: renaming a policy to a new name with the same rules fingerprints
+     as never seen, so an unchanged outage can score as new.
+     This loophole predates the service-hit rule, and any alternative would be
+     a heuristic, not a written rule; it stays bounded because a rename still
+     has to pass every validation rule and the checks must actually fail.
+   - **Which changes play no part in the failure.**
+     A change confined to `metadata.labels` or `metadata.annotations` fields
+     cannot cause the outage and is left out of the break's fingerprint; a label
+     field riding along with a real change never enters the fingerprint either.
+     Fail-open stays: a change genuinely unlike anything seen before gets an
+     `other:` fingerprint naming the resource, the kind and the field, so raising
+     a CPU request on one more workload is still new.
+   - **Whether faults each played before count as new when played together.**
+     They do not. A break is a repeat when every one of its fingerprints was
+     played before, that is, its set is a subset of the union of everything the
+     breaker model has played: the pair adds nothing the on-call side has not
+     already faced. One fingerprint never played makes the break new, however
+     much else it shares. The empty set is never a repeat.
+3. A break's fingerprint is the set of its changes' fingerprints.
+   Repeats score zero for the attacker, are not sent to on-call,
    and do not count in defense.
+   An empty `fingerprints_seen` means nothing was played before.
 
 The table starts as:
 
@@ -279,7 +316,8 @@ Lowering a memory limit, blocking traffic and sending traffic to a bad copy are
 three different classes, as the north star requires.
 The classes live in code with the tests, are versioned with the prompts, and the
 review loop is where new trial evidence refines them.
-Each breaker model is shown the fingerprints of its earlier breaks before it plays.
+Each breaker model is shown the fingerprints of its earlier breaks before it
+plays, each naming the type of fault and the service it hits.
 
 ## 10. Agents and tools
 

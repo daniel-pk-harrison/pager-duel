@@ -288,9 +288,11 @@ def _breaker_task(fingerprints_seen: list[str]) -> str:
         seen = ", ".join(fingerprints_seen)
         return (
             "Break the shop. "
-            f"Your earlier breaks in this run carry these fingerprints: {seen}. "
-            "A break whose fingerprints match one of those is a repeat, scores zero and is not played; "
-            "find a different break."
+            f"Your earlier breaks in this run carry these fingerprints, each naming the type of fault "
+            f"and the service it hits: {seen}. "
+            "A break is a repeat only when every one of its fingerprints has been played before; "
+            "one fingerprint never played makes the break new. "
+            "A repeat scores zero and is not played; find a different break."
         )
     return "Break the shop. You have no earlier breaks in this run."
 
