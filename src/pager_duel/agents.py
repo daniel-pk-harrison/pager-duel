@@ -13,8 +13,9 @@ call, so a test never waits on the wall clock. Prompts are versioned files
 under `prompts/`, read from the installed package, and their SHA-256 rides on
 every `Step` so the recording shows which prompt version played.
 
-A refusal is detected from the model's structured output only — no tool calls
-plus refusal language — recorded as `stopped_by == "refusal"` and never retried.
+A refusal is the model's own stop reason or a refusal detected from its
+structured output — no tool calls plus refusal language — recorded as
+`stopped_by == "refusal"` and never retried.
 The on-call side's user message is the alert and nothing else: never the
 breaker's identity, the diff, model names or break scripts.
 """
@@ -241,6 +242,9 @@ class _Loop:
                 latency_s=result.latency_s,
                 tool_calls=list(result.tool_calls),
             )
+            # The hosted API's own stop reason outranks the text heuristic: an API-level refusal is a refusal.
+            if result.stop_reason == "refusal":
+                return {"steps": [_step(draft, prompt_sha256, [])], "stopped_by": "refusal"}
             if _is_refusal(result):
                 return {"steps": [_step(draft, prompt_sha256, [])], "stopped_by": "refusal"}
             if not result.tool_calls:

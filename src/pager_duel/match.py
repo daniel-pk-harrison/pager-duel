@@ -20,7 +20,7 @@ from typing import Any, Protocol, cast
 from mcp.server import Server
 
 from pager_duel import cluster
-from pager_duel.agents import AgentResult
+from pager_duel.agents import AgentResult, Step
 from pager_duel.checks import CHECK_COUNT, REQUEST_TIMEOUT_S, Check, RoundResult, load_checks, run_round
 from pager_duel.kubeclient import build_clients, serves
 from pager_duel.recording import Event, append_event, read_events
@@ -174,27 +174,35 @@ def _alert(result: RoundResult) -> str:
     return "\n".join(lines)
 
 
+def _recorded_step(step: Step) -> dict[str, Any]:
+    """One step as its recorded dict; the cost and cache keys ride only on steps whose usage carries a cost — hosted calls."""
+    tokens: dict[str, Any] = {"input": step.usage.input_tokens, "output": step.usage.output_tokens}
+    recorded: dict[str, Any] = {
+        "index": step.index,
+        "model": step.model,
+        "prompt_sha256": step.prompt_sha256,
+        "text": step.text,
+        "tokens": tokens,
+        "latency_s": step.latency_s,
+        "tools": [
+            {"tool": t.call.name, "arguments": t.call.arguments, "result": t.result, "is_error": t.is_error}
+            for t in step.tool_outcomes
+        ],
+    }
+    if step.usage.cost_usd is not None:
+        recorded["cost_usd"] = step.usage.cost_usd
+        tokens["cache_read"] = step.usage.cache_read_input_tokens
+        tokens["cache_creation"] = step.usage.cache_creation_input_tokens
+    return recorded
+
+
 def steps_event(side: Side, result: AgentResult, *, alert: str | None = None) -> Event:
     """One agent run as a steps event: every step's tools, arguments, results, tokens, latency and prompt."""
     event: Event = {
         "type": "steps",
         "side": side,
         "stopped_by": result.stopped_by,
-        "steps": [
-            {
-                "index": step.index,
-                "model": step.model,
-                "prompt_sha256": step.prompt_sha256,
-                "text": step.text,
-                "tokens": {"input": step.usage.input_tokens, "output": step.usage.output_tokens},
-                "latency_s": step.latency_s,
-                "tools": [
-                    {"tool": t.call.name, "arguments": t.call.arguments, "result": t.result, "is_error": t.is_error}
-                    for t in step.tool_outcomes
-                ],
-            }
-            for step in result.steps
-        ],
+        "steps": [_recorded_step(step) for step in result.steps],
     }
     if alert is not None:
         event["alert"] = alert
