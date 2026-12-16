@@ -1,13 +1,15 @@
 """The match recording: an append-only JSONL event log, one typed event per line."""
 
 import json
+import os
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 type Event = dict[str, Any]
 
 SCHEMA_VERSION = 1
-WRITER_VERSION = "0.1.0"
+WRITER_VERSION = version("pager-duel")
 
 
 def _schema_event() -> Event:
@@ -18,9 +20,19 @@ def _schema_event() -> Event:
 def append_event(path: Path, event: Event) -> None:
     """Append one event as a single JSON line, creating the file with its schema line when new."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not path.exists() or path.stat().st_size == 0
+    # A crash mid-write can leave a truncated last line; close it off so the
+    # next event stays on its own line and survives to be read.
+    truncated = False
+    if not new_file:
+        with path.open("rb") as probe:
+            probe.seek(-1, os.SEEK_END)
+            truncated = probe.read(1) != b"\n"
     with path.open("a", encoding="utf-8") as handle:
-        if handle.tell() == 0:
+        if new_file:
             handle.write(json.dumps(_schema_event(), sort_keys=True) + "\n")
+        if truncated:
+            handle.write("\n")
         handle.write(json.dumps(event, sort_keys=True) + "\n")
         handle.flush()
 

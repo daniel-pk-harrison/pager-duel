@@ -45,6 +45,21 @@ def test_partial_last_line_is_ignored(tmp_path: Path) -> None:
     assert lines[1] == MATCH
 
 
+def test_append_after_truncated_line_recovers(tmp_path: Path) -> None:
+    path = tmp_path / "match.jsonl"
+    append_event(path, MATCH)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"type": "steps", "ts":')
+
+    append_event(path, STEPS)
+
+    lines = read_events(path)
+
+    assert lines[0]["type"] == "schema"
+    assert lines[1] == MATCH
+    assert lines[2] == STEPS
+
+
 def test_append_creates_parent(tmp_path: Path) -> None:
     path = tmp_path / "runs" / "m1" / "match.jsonl"
     append_event(path, MATCH)
