@@ -67,7 +67,13 @@ MONITORING_ENDPOINTS: dict[str, tuple[str, ...]] = {
 # drift from the allowlist it demonstrates.
 MONITORING_EXAMPLES: dict[str, str] = {
     "metric_query": "/api/v1/query?query=up",
-    "trace_query": "/jaeger/ui/api/v3/traces?service=frontend&limit=5",
+    "trace_query": (
+        "/jaeger/ui/api/v3/traces"
+        "?query.serviceName=frontend"
+        "&query.startTimeMin=2020-01-01T00:00:00Z"
+        "&query.startTimeMax=2030-01-01T00:00:00Z"
+        "&query.searchDepth=5"
+    ),
     "log_query": "/_search?q=*:*",
 }
 
