@@ -164,6 +164,77 @@ def test_scripted_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> N
                 admin.apply(kind, NAMESPACE, {key: value for key, value in resource.items() if key != "status"})
 
 
+def test_free_breaker_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> None:
+    """The free-breaker mode end to end on a real cluster: no script, and the breaker writing
+    as its own identity.
+
+    Mirrors the scripted match with exactly two differences: the plan carries no break
+    name, and the breaker's scripted stand-in acts through the agent client — the
+    RBAC-scoped identity a real BreakerAgent writes with — not the admin client. The fixer
+    stays the scripted on-call on the admin client, as the scripted match's fixer is.
+    """
+    cluster.install_stand_in(KUBECONFIG, NAMESPACE)
+    cluster.wait_ready(KUBECONFIG, NAMESPACE, timeout_s=180)
+    cluster.create_agent_rbac(KUBECONFIG, NAMESPACE)
+    admin, agent = kubeclient.build_clients(KUBECONFIG, NAMESPACE, lifetime_s=3600)
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    known_good = tuple(capture(admin, NAMESPACE).values())
+    plan = match.MatchPlan(
+        break_name=None,
+        checks_path=SHOP_CHECKS,
+        breaker_model="scripted",
+        oncall_model="scripted-fixer",
+        base_url=f"http://127.0.0.1:{_free_port()}",
+        namespace=NAMESPACE,
+        inventory=frozenset(),
+        known_good=known_good,
+        no_action_s=0.0,
+        hold_rounds=2,
+        hold_gap_s=0.5,
+        restart_settle_s=10.0,
+    )
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> _ScriptAgent:
+        if side == "breaker":
+            return _ScriptAgent(agent, changes)
+        return _ScriptAgent(admin, invert_diff(changes))
+
+    try:
+        result = asyncio.run(
+            match.play_match(
+                plan,
+                agent_factory=make,
+                recorder_dir=tmp_path,
+                kubeconfig=KUBECONFIG,
+                client_factory=lambda: (admin, agent),
+                check_runner=cli.service_forward_round(KUBECONFIG, NAMESPACE, "frontend", 8000),
+                keep_cluster=True,
+                breaks_dir=BREAKS,
+            )
+        )
+
+        # The free match recorded itself as free, from the first event on.
+        assert result.recording_path.exists()
+        assert result.recording_path.name.endswith("-free.jsonl")
+        events = read_events(result.recording_path)
+        match_event = next(event for event in events if event["type"] == "match")
+        break_event = next(event for event in events if event["type"] == "break")
+        assert match_event["break"] == "free"
+        assert break_event["break"] == "free"
+
+        # The break validated, and the scripted fixer healed it and the referee judged the win.
+        assert result.validation is not None
+        assert result.validation.passed, result.validation.rules
+        assert result.verdict is not None
+        assert result.verdict.won, result.verdict.why
+    finally:
+        # The session fixture owns the cluster; the shop is left healthy for whatever runs next.
+        for resource in known_good:
+            kind = str(resource.get("kind", ""))
+            if kubeclient.serves(kind):
+                admin.apply(kind, NAMESPACE, {key: value for key, value in resource.items() if key != "status"})
+
+
 def test_scripted_netpol_deny_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> None:
     """The second scripted match: a NetworkPolicy denying frontend → backend traffic, fixed by deleting it.
 
