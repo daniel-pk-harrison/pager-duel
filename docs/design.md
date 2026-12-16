@@ -339,7 +339,8 @@ SDK types never leak past it, so a model swap is a one-file change.
   They face the same outages, share one cap and one adapter, and play in the
   pilot and the final run alike.
   With prompt caching a side costs about $0.80 per match on Opus and $0.40 on
-  Sonnet, so an outage costs about $1.50 across the grid.
+  Sonnet, so an accepted outage costs about $1.50 across the grid, plus one side
+  for every hosted break that is rejected or repeated.
   The pilot's cost report replaces these estimates.
 
 Every adapter: explicit timeout per call; backoff retry on 429/5xx/timeouts
@@ -526,6 +527,6 @@ Making the repo public and turning on Pages are the owner's.
 | The repeat rule | section 9 |
 | The hold period | section 7 |
 | The second local model | section 11: gpt-oss-120b, owner-started |
-| How the hosted matches fit the cap | section 11 |
+| How the hosted matches fit the cap | section 11 for the estimates and the cap, section 13 for the final run's size |
 | The stand-in shop for CI | section 6 |
 | The website's presentation | section 15 |

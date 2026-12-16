@@ -307,7 +307,7 @@ Between milestones 3 and 5, work that needs the owner may be parked while the we
 - The length of the hold period, given the 80 seconds seen in the trial.
 - The second local model. It must fit on a 72 GB card by itself, and gpt-oss-120b is already on the PC.
 - How the hosted matches fit the cap. A match costs very roughly $0.80 for one side on Opus 5.5, and $0.40 on Sonnet 5.5.
-  With four models breaking in equal shares and every one of them on call, that is about $1.50 an outage.
+  With four models breaking in equal shares and every one of them on call, that is about $1.50 for each accepted outage, plus one side for every hosted break that is rejected or repeated.
   Both sides cost about the same. That comes from the trial's average token counts, and only holds with prompt caching, so caching is required. Without it, the same match costs about four times as much.
   Long matches cost far more than average.
   Every hosted run reports its real cost per match after the first few, and stops if that would not fit the cap.
