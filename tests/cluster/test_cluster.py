@@ -25,7 +25,11 @@ type Json = dict[str, "Json"] | list["Json"] | str | int | float | bool | None
 
 
 def _ok(*cmd: str) -> bool:
-    return subprocess.run([*cmd], check=False, capture_output=True).returncode == 0
+    try:
+        result = subprocess.run([*cmd], check=False, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
 
 
 def _kind_clusters() -> set[str]:
@@ -51,7 +55,7 @@ def _wait_for_port(port: int, timeout_s: float = 90.0) -> None:
             conn.close()
             if response.status == 200:
                 return
-        except OSError:
+        except OSError, http.client.HTTPException:
             pass
         time.sleep(0.5)
     raise RuntimeError(f"frontend on port {port} never became ready")
@@ -112,12 +116,16 @@ def tools() -> None:
 
 @pytest.fixture(scope="module")
 def image(tools: None) -> Iterator[None]:
-    subprocess.run(
+    result = subprocess.run(
         ["docker", "build", "-t", cluster.IMAGE, str(SHOP_DIR)],
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
         timeout=600,
     )
+    if result.returncode != 0:
+        # A CI failure with the build's output swallowed is undiagnosable.
+        raise RuntimeError(f"docker build failed:\n{result.stderr}")
     yield
     subprocess.run(["docker", "rmi", cluster.IMAGE], check=False, capture_output=True)
 
@@ -160,7 +168,12 @@ def test_stand_in_comes_up_healthy_and_serves_checks(test_cluster: None) -> None
         assert failures == {}, f"customer checks failed: {failures}"
     finally:
         forward.terminate()
-        forward.wait(timeout=10)
+        try:
+            forward.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # A stuck port-forward must not mask the test's own failure.
+            forward.kill()
+            forward.wait(timeout=10)
 
 
 def test_agent_rbac_denies_what_the_design_denies(test_cluster: None) -> None:
