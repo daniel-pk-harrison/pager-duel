@@ -309,17 +309,22 @@ async def test_repair_round_waits_out_the_referees_own_restart(tmp_path: Path) -
     shop's restart wave takes longer than a fixed settle: the round is retried until the
     shop serves again, every attempt is recorded, and the break validates on the passing one.
 
-    The fake world: check round 4 — the repair round's first attempt — fails as if the
-    rollout were still landing; every later round reads the world state.
+    The fake world: the first round measured healthy after the world was seen broken — the
+    repair round's first attempt, right after the referee undid the break — fails once as if
+    the rollout were still landing; every other round reads the world state.
     """
     client = FakeClient(_healthy())
     stateful = _fake_rounds(client)
-    calls = {"n": 0}
+    landing = {"seen_break": False, "spent": False}
 
     def rollout_landing(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
-        calls["n"] += 1
         names = [check.name for check in checks]
-        if calls["n"] == 4:
+        service = client.get("Service", NS, "frontend")
+        healthy = service is not None and service["spec"]["ports"][0]["targetPort"] == 8000
+        if not healthy:
+            landing["seen_break"] = True
+        elif landing["seen_break"] and not landing["spent"]:
+            landing["spent"] = True
             return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
         return stateful(base_url, checks)
 
