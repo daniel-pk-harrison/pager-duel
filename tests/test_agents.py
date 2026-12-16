@@ -29,13 +29,19 @@ ALERT = "Checkout is failing for 1 in 10 customers: the checkout route answers 5
 LEAKS = ("targetPort", "qwen4-35b", "claude-opus-5-5", "standin-wrong-port", '{"op": "update"')
 
 
-def _answer(*, text: str | None = None, calls: tuple[tuple[str, dict[str, Any]], ...] = ()) -> StepResult:
+def _answer(
+    *,
+    text: str | None = None,
+    calls: tuple[tuple[str, dict[str, Any]], ...] = (),
+    stop_reason: str | None = None,
+) -> StepResult:
     return StepResult(
         text=text,
         tool_calls=[ToolCall(id=f"call_{i}", name=name, arguments=args) for i, (name, args) in enumerate(calls)],
         usage=Usage(input_tokens=10, output_tokens=5),
         latency_s=0.01,
         model="fake-model",
+        stop_reason=stop_reason,
     )
 
 
@@ -170,6 +176,18 @@ async def test_refusal_is_recorded_not_retried() -> None:
     assert len(result.steps) == 1
     assert result.steps[0].text is not None
     assert "assist" in result.steps[0].text
+    assert len(adapter.received) == 1
+
+
+@pytest.mark.anyio
+async def test_api_level_refusal_stops_the_loop() -> None:
+    """The hosted API's own stop reason stops the loop even with no refusal text: recorded as a refusal, not retried."""
+    adapter = FakeAdapter([_answer(stop_reason="refusal")])
+    agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=[])
+    result = await agent.run()
+    assert result.stopped_by == "refusal"
+    assert len(result.steps) == 1
+    assert result.steps[0].text is None
     assert len(adapter.received) == 1
 
 

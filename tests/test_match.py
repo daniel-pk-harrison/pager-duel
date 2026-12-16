@@ -106,6 +106,36 @@ class ScriptedAgent:
         return AgentResult(steps=[step], stopped_by="done")
 
 
+def _hosted_step(index: int) -> Step:
+    """One step as a hosted call records it: a dollar cost and both cache token counts on the usage."""
+    return Step(
+        index=index,
+        model="fake-hosted",
+        prompt_sha256="0" * 64,
+        text=None,
+        usage=Usage(
+            input_tokens=10,
+            output_tokens=5,
+            cost_usd=0.01,
+            cache_read_input_tokens=100,
+            cache_creation_input_tokens=20,
+        ),
+        latency_s=0.01,
+        tool_outcomes=[],
+    )
+
+
+class HostedAgent:
+    """A fake hosted-side agent: one action on the world, two steps that carry cost, then done."""
+
+    def __init__(self, act: Callable[[], None]) -> None:
+        self._act = act
+
+    async def run(self) -> AgentResult:
+        self._act()
+        return AgentResult(steps=[_hosted_step(0), _hosted_step(1)], stopped_by="done")
+
+
 def _factory(
     client: FakeClient, changes: list[dict[str, Any]], alerts: list[tuple[str, str]] | None = None
 ) -> match.AgentFactory:
@@ -219,6 +249,42 @@ async def test_full_match_records_every_stage(tmp_path: Path) -> None:
         assert leak not in alert
     # The factory handed the on-call agent the very alert the recording holds; the breaker got none.
     assert alerts == [("breaker", ""), ("oncall", alert)]
+
+
+@pytest.mark.anyio
+async def test_hosted_steps_carry_their_cost_and_cache_tokens(tmp_path: Path) -> None:
+    """A hosted call's dollar cost and cache counts ride on its step; every step of the match carries them."""
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> HostedAgent:
+        if side == "breaker":
+            return HostedAgent(lambda: apply_diff(client, NS, changes))
+        return HostedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
+
+    result = await _play(_plan(), client, tmp_path, agent_factory=make)
+    events = read_events(result.recording_path)
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert len(steps_events) == 2
+    for event in steps_events:
+        assert len(event["steps"]) == 2
+        for step in event["steps"]:
+            assert step["cost_usd"] == 0.01
+            assert step["tokens"] == {"input": 10, "output": 5, "cache_read": 100, "cache_creation": 20}
+
+
+@pytest.mark.anyio
+async def test_a_local_match_records_no_cost_or_cache_keys(tmp_path: Path) -> None:
+    """A local call's usage carries no cost: its steps hold none of the cost keys, so the recording's shape is unchanged."""
+    client = FakeClient(_healthy())
+    result = await _play(_plan(), client, tmp_path)
+    events = read_events(result.recording_path)
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert len(steps_events) == 2
+    for event in steps_events:
+        for step in event["steps"]:
+            assert "cost_usd" not in step
+            assert set(step["tokens"]) == {"input", "output"}
 
 
 @pytest.mark.anyio
