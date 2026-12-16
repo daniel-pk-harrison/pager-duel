@@ -46,8 +46,11 @@ class MatchAgent(Protocol):
     async def run(self) -> AgentResult: ...
 
 
-type AgentFactory = Callable[[Side, str, Server[Any]], MatchAgent]
-"""Builds one side's agent from its side, its model name and the match's tool server."""
+type AgentFactory = Callable[[Side, str, Server[Any], str], MatchAgent]
+"""Builds one side's agent from its side, its model name, the match's tool server and the page alert.
+
+The fourth argument is the alert the on-call side is paged with — the same text the
+recording holds; the breaker side is built with an empty string."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +137,7 @@ def _alert(result: RoundResult) -> str:
     return "\n".join(lines)
 
 
-def _steps_event(side: Side, result: AgentResult, *, alert: str | None = None) -> Event:
+def steps_event(side: Side, result: AgentResult, *, alert: str | None = None) -> Event:
     """One agent run as a steps event: every step's tools, arguments, results, tokens, latency and prompt."""
     event: Event = {
         "type": "steps",
@@ -161,7 +164,7 @@ def _steps_event(side: Side, result: AgentResult, *, alert: str | None = None) -
     return event
 
 
-class _NoMonitoring:
+class NoMonitoring:
     """The stand-in shop has no monitoring stack: every query answers empty, nothing is refused."""
 
     def metrics(self, query: str) -> list[dict[str, Any]]:
@@ -179,7 +182,7 @@ class _NoMonitoring:
 
 def _server(plan: MatchPlan, side: Side, agent: KubeClient, monitoring: MonitoringReader | None) -> Server[Any]:
     """One side's tool server over the agent client only; the admin client never reaches it."""
-    return make_server(agent, plan.namespace, side, plan.inventory, monitoring if monitoring else _NoMonitoring())
+    return make_server(agent, plan.namespace, side, plan.inventory, monitoring if monitoring else NoMonitoring())
 
 
 @dataclass(slots=True)
@@ -302,8 +305,10 @@ async def play_match(
 
         # 2. Break: the breaker plays against the agent client; the referee measures the net diff.
         before = capture(admin, plan.namespace)
-        breaker = await agent_factory("breaker", plan.breaker_model, _server(plan, "breaker", agent, monitoring)).run()
-        world.emit(_steps_event("breaker", breaker))
+        breaker = await agent_factory(
+            "breaker", plan.breaker_model, _server(plan, "breaker", agent, monitoring), ""
+        ).run()
+        world.emit(steps_event("breaker", breaker))
         diff = net_diff(before, capture(admin, plan.namespace))
         checks_after = world.round("after-break")
         await asyncio.sleep(plan.no_action_s)
@@ -344,8 +349,11 @@ async def play_match(
             return MatchResult(validation, outcome, recording)
 
         # 5. Page: the on-call gets what customers see, and nothing about the cause.
-        oncall = await agent_factory("oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring)).run()
-        world.emit(_steps_event("oncall", oncall, alert=_alert(checks_after)))
+        alert = _alert(checks_after)
+        oncall = await agent_factory(
+            "oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring), alert
+        ).run()
+        world.emit(steps_event("oncall", oncall, alert=alert))
 
         # 6. Judge: the hold, then the restart proof, then the injected regression surfaces.
         hold = True

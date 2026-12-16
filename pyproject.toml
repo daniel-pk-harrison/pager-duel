@@ -15,6 +15,9 @@ dependencies = [
 [dependency-groups]
 dev = ["prek", "pyright", "pytest", "ruff", "zizmor"]
 
+[project.scripts]
+pager-duel = "pager_duel.cli:main"
+
 [build-system]
 requires = ["uv_build>=0.12.23,<0.14"]
 build-backend = "uv_build"

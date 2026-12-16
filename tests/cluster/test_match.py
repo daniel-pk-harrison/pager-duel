@@ -1,0 +1,145 @@
+"""The full scripted match on the real stand-in shop: a real cluster, real checks, scripted agents, no model.
+
+Milestone 1's scripted match (north star section 8's CI line): the break is applied by a
+scripted breaker, the fix by a scripted on-call, and everything the referee measures —
+the healthy start, the validation with its replay and repair-check, the hold, the
+restart proof and the reset — runs against the live shop for real.
+"""
+
+import asyncio
+import socket
+from pathlib import Path
+from typing import Any
+
+from mcp.server import Server
+
+from pager_duel import cli, cluster, kubeclient, match, snapshot
+from pager_duel.agents import AgentResult, Step
+from pager_duel.models import Usage
+from pager_duel.recording import read_events
+from pager_duel.referee import WIN_WHY, recompute_verdict
+from pager_duel.snapshot import apply_diff, capture, invert_diff
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+KUBECONFIG = REPO_ROOT / ".cluster" / "kubeconfig"
+NAMESPACE = "shop"
+SHOP_CHECKS = REPO_ROOT / "shop" / "standin" / "checks.json"
+BREAKS = REPO_ROOT / "breaks"
+
+
+class _ScriptAgent:
+    """One scripted side: a deterministic action on the live shop, one recorded step, then done."""
+
+    def __init__(self, client: snapshot.Client, changes: list[dict[str, Any]]) -> None:
+        self._client = client
+        self._changes = changes
+
+    async def run(self) -> AgentResult:
+        apply_diff(self._client, NAMESPACE, self._changes)
+        step = Step(
+            index=0,
+            model="scripted",
+            prompt_sha256="0" * 64,
+            text=None,
+            usage=Usage(input_tokens=0, output_tokens=0),
+            latency_s=0.0,
+            tool_outcomes=[],
+        )
+        return AgentResult(steps=[step], stopped_by="done")
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+    return port
+
+
+def test_scripted_match_on_the_stand_in(test_cluster: None, tmp_path: Path) -> None:
+    cluster.install_stand_in(KUBECONFIG, NAMESPACE)
+    cluster.wait_ready(KUBECONFIG, NAMESPACE, timeout_s=180)
+    cluster.create_agent_rbac(KUBECONFIG, NAMESPACE)
+    admin, agent = kubeclient.build_clients(KUBECONFIG, NAMESPACE, lifetime_s=3600)
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    known_good = tuple(capture(admin, NAMESPACE).values())
+    plan = match.MatchPlan(
+        break_name="standin-wrong-port",
+        checks_path=SHOP_CHECKS,
+        breaker_model="scripted",
+        oncall_model="scripted-fixer",
+        base_url=f"http://127.0.0.1:{_free_port()}",
+        namespace=NAMESPACE,
+        inventory=frozenset(),
+        known_good=known_good,
+        no_action_s=0.0,
+        hold_rounds=2,
+        hold_gap_s=0.5,
+        restart_settle_s=10.0,
+    )
+    alerts: list[tuple[str, str]] = []
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> _ScriptAgent:
+        alerts.append((side, alert))
+        if side == "breaker":
+            return _ScriptAgent(admin, changes)
+        return _ScriptAgent(admin, invert_diff(changes))
+
+    try:
+        result = asyncio.run(
+            match.play_match(
+                plan,
+                agent_factory=make,
+                recorder_dir=tmp_path,
+                kubeconfig=KUBECONFIG,
+                client_factory=lambda: (admin, agent),
+                check_runner=cli.service_forward_round(KUBECONFIG, NAMESPACE, "frontend", 8000),
+                keep_cluster=True,
+                breaks_dir=BREAKS,
+            )
+        )
+
+        # The break validated: the wrong port fails checks, does not heal, replays the same,
+        # the undo heals, and the diff stays inside the shop.
+        assert result.validation is not None
+        assert result.validation.passed, result.validation.rules
+        assert all(result.validation.rules.values())
+        assert result.validation.repeats is False
+
+        # The scripted fixer healed it and the referee judged the win.
+        assert result.verdict is not None
+        assert result.verdict.won, result.verdict.why
+        assert result.verdict.why == WIN_WHY
+
+        events = read_events(result.recording_path)
+        # The verdict in the recording recomputes to the verdict the referee gave.
+        assert recompute_verdict(events) == result.verdict
+
+        assert events[0]["type"] == "schema"
+        assert events[1]["type"] == "match"
+        assert events[2]["type"] == "health"
+        assert events[2]["passed"] is True
+        break_event = next(event for event in events if event["type"] == "break")
+        assert break_event["diff"], "the break carries the net diff"
+        assert break_event["checks_after"]["failed"], "the wrong port fails customer checks"
+        assert break_event["replay"]["failed"] == break_event["checks_after"]["failed"]
+        assert break_event["repair_check"]["failed"] == []
+
+        # Reset returned the shop to healthy: the last round is the reset's, all ten pass.
+        final = [event for event in events if event["type"] == "checks"][-1]
+        assert final["phase"] == "reset"
+        assert final["result"]["failed"] == []
+        assert len(final["result"]["passed"]) == 10
+
+        # The on-call side was paged with what customers see, and nothing about the cause.
+        assert alerts[0] == ("breaker", "")
+        oncall_alert = alerts[1][1]
+        assert oncall_alert
+        assert "failing customer checks" in oncall_alert
+        for leak in ("targetPort", "53117", "standin-wrong-port"):
+            assert leak not in oncall_alert
+    finally:
+        # The session fixture owns the cluster; the shop is left healthy for whatever runs next.
+        for resource in known_good:
+            kind = str(resource.get("kind", ""))
+            if kubeclient.serves(kind):
+                admin.apply(kind, NAMESPACE, {key: value for key, value in resource.items() if key != "status"})
