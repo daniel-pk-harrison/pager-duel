@@ -205,6 +205,25 @@ def _agent_factory(admin: kubeclient.KubernetesClient, changes: list[Change], pr
     return make
 
 
+def _free_agent_factory(plan: match.MatchPlan) -> match.AgentFactory:
+    """The free-breaker match's agents: the breaker is the real local model inventing its own break;
+    the on-call is the real local model, exactly as the scripted match's on-call is.
+    """
+
+    def make(side: Side, model: str, server: Server[Any], alert: str) -> BreakerAgent | OncallAgent:
+        if side == "breaker":
+            return BreakerAgent(
+                LocalOpenAIAdapter(LOCAL_MODEL_URL, plan.breaker_model),
+                server,
+                fingerprints_seen=sorted(plan.fingerprints_seen),
+                max_steps=plan.breaker_max_steps,
+                wall_clock_s=plan.wall_clock_s,
+            )
+        return OncallAgent(LocalOpenAIAdapter(LOCAL_MODEL_URL, model), server, alert=alert)
+
+    return make
+
+
 def _replica_regressions(admin: kubeclient.KubernetesClient) -> list[str]:
     """The stand-in's regression surface: worsened when any Deployment is not fully ready."""
     for deployment in admin.list("Deployment", NAMESPACE):
@@ -309,9 +328,15 @@ def cmd_match(args: argparse.Namespace) -> int:
     name = require_cluster_name(args.name)
     kubeconfig = Path(args.kubeconfig)
     try:
-        # A malformed break script fails here, before a cluster exists; the teardown below is then a no-op.
-        changes = match.load_break(args.break_name, BREAKS_DIR)
-        prompt_sha256 = hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
+        # The mode decision and every input validation sit before cluster_up: a bad invocation
+        # never leaves a cluster standing. A malformed break script fails here; the teardown
+        # below is then a no-op. Omitting --break plays the free mode: the breaker is a model
+        # that invents its own break, so there is no script to load.
+        free = args.break_name is None
+        changes: list[Change] = [] if free else match.load_break(args.break_name, BREAKS_DIR)
+        prompt_sha256 = (
+            "" if free else hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
+        )
         cluster.cluster_up(name, kubeconfig)
         if args.shop == "real":
             # install_real waits for readiness itself and writes the install's data files.
@@ -329,7 +354,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         plan = match.MatchPlan(
             break_name=args.break_name,
             checks_path=checks_path,
-            breaker_model=SCRIPTED_BREAKER,
+            breaker_model=LOCAL_MODEL if free else SCRIPTED_BREAKER,
             oncall_model=oncall_model,
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
@@ -339,6 +364,9 @@ def cmd_match(args: argparse.Namespace) -> int:
             kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
+        agent_factory: match.AgentFactory = (
+            _free_agent_factory(plan) if free else _agent_factory(admin, changes, prompt_sha256)
+        )
         reader: MonitoringReader | None = (
             monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
         )
@@ -346,7 +374,7 @@ def cmd_match(args: argparse.Namespace) -> int:
             result = asyncio.run(
                 match.play_match(
                     plan,
-                    agent_factory=_agent_factory(admin, changes, prompt_sha256),
+                    agent_factory=agent_factory,
                     recorder_dir=RECORDINGS_DIR,
                     kubeconfig=kubeconfig,
                     client_factory=lambda: (admin, agent),
@@ -479,7 +507,11 @@ def build_parser() -> argparse.ArgumentParser:
     match_parser = subcommands.add_parser(
         "match", help="one match, full lifecycle: create the cluster, play, record, remove"
     )
-    match_parser.add_argument("--break", dest="break_name", required=True, help="the break script's name under breaks/")
+    match_parser.add_argument(
+        "--break",
+        dest="break_name",
+        help="the break script's name under breaks/; omit it and the breaker is a model that invents its own break",
+    )
     match_parser.add_argument(
         "--on-call", dest="on_call", required=True, help="the on-call model (milestone 1: qwen4-35b)"
     )

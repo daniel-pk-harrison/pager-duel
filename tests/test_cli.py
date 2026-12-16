@@ -5,10 +5,12 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from mcp.server import Server
 
-from pager_duel import cli
+from pager_duel import cli, match
 from pager_duel.checks import Check, Expect
 
 
@@ -155,6 +157,44 @@ def test_the_committed_inventory_passes_the_matches_validation(monkeypatch: pyte
     monkeypatch.setattr(cli.match, "play_match", stand_in_match)
     code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--shop", "real", "--keep"])
     assert code == 0
+
+
+def test_omitting_break_plays_a_free_match_with_the_local_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Omitting --break makes the breaker a model that invents its own break: no script load,
+    breaker_model is the local model, and the factory handed to play_match builds the real
+    BreakerAgent for the breaker and the OncallAgent for the on-call."""
+    monkeypatch.setattr(cli.cluster, "cluster_up", _noop)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _noop)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _noop)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
+    monkeypatch.setattr(cli, "capture", _no_manifests)
+
+    def no_script_load(*args: object, **kwargs: object) -> None:
+        pytest.fail("a free match loaded a break script")
+
+    monkeypatch.setattr(cli.match, "load_break", no_script_load)
+
+    plans: list[match.MatchPlan] = []
+    factories: list[match.AgentFactory] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+    assert cli.main(["match", "--on-call", "qwen4-35b", "--keep"]) == 0
+    assert len(plans) == 1
+    assert plans[0].break_name is None
+    assert plans[0].breaker_model == cli.LOCAL_MODEL
+
+    # The factory cmd_match chose is the free one: it builds the real breaker and on-call agents.
+    server: Server[object] = Server("test")
+    assert isinstance(factories[0]("breaker", cli.LOCAL_MODEL, server, ""), cli.BreakerAgent)
+    assert isinstance(factories[0]("oncall", cli.LOCAL_MODEL, server, "the alert"), cli.OncallAgent)
 
 
 def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:

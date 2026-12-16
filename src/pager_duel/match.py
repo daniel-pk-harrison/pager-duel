@@ -59,11 +59,12 @@ recording holds; the breaker side is built with an empty string."""
 class MatchPlan:
     """One match: the break script, the checks, the two models, the limits and the inventory.
 
-    `fingerprints_seen` are the breaks this breaker already played; `known_good` is
-    the shop's install manifests. A match faces one on-call model: one per grid match.
+    `break_name` is the break script's name; `None` means the breaker is a model that
+    invents its own break. `fingerprints_seen` are the breaks this breaker already played;
+    `known_good` is the shop's install manifests. A match faces one on-call model: one per grid match.
     """
 
-    break_name: str
+    break_name: str | None
     checks_path: Path
     breaker_model: str
     oncall_model: str
@@ -106,6 +107,12 @@ def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
         if not isinstance(entry, dict) or not {"op", "kind", "name", "fields"} <= set(cast("dict[str, Any]", entry)):
             raise ValueError(f"{path}: every Change needs op, kind, name and fields")
     return cast("list[Change]", entries)
+
+
+def _load_break_if_scripted(plan: MatchPlan, breaks_dir: Path) -> None:
+    """A scripted match's script is loaded — and so validated; a free break has none to load."""
+    if plan.break_name is not None:
+        load_break(plan.break_name, breaks_dir)
 
 
 def _now() -> str:
@@ -289,10 +296,11 @@ async def play_match(
     The cluster comes down in a `finally` unless `keep_cluster` — every exit, malformed inputs included.
     `client_factory`, `check_runner` and `teardown` are the seams tests inject fakes through.
     """
-    recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{plan.break_name}.jsonl"
+    break_label = "free" if plan.break_name is None else plan.break_name
+    recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{break_label}.jsonl"
     try:
         # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
-        load_break(plan.break_name, breaks_dir)
+        _load_break_if_scripted(plan, breaks_dir)
         checks = load_checks(plan.checks_path)
         # The agent token's lifetime: the plan's own time limits plus the pinned ten minutes.
         admin, agent = (
@@ -306,7 +314,7 @@ async def play_match(
         world.emit(
             {
                 "type": "match",
-                "break": plan.break_name,
+                "break": break_label,
                 # The plan's configured names: this event fires before any model call, so the server-answered ones ride the steps events.
                 "requested_breaker_model": plan.breaker_model,
                 "requested_oncall_model": plan.oncall_model,
@@ -366,7 +374,7 @@ async def play_match(
         world.emit(
             {
                 "type": "break",
-                "break": plan.break_name,
+                "break": break_label,
                 "diff": diff,
                 "checks_after": _round_result(checks_after),
                 "no_action_run": _round_result(no_action),

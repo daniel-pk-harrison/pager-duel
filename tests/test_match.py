@@ -150,6 +150,8 @@ async def _play(
     teardown: Callable[[], None] | None = None,
     keep_cluster: bool = False,
 ) -> match.MatchResult:
+    if plan.break_name is None:
+        raise ValueError("_play plays a scripted match; the free-break tests call play_match directly")
     changes = match.load_break(plan.break_name, BREAKS)
     return await match.play_match(
         plan,
@@ -449,6 +451,69 @@ async def test_malformed_break_or_checks_still_tear_down(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="expected exactly 10 checks"):
         await play(dataclasses.replace(_plan(), checks_path=tmp_path / "empty-checks.json"))
     assert down == ["down", "down"]
+
+
+@pytest.mark.anyio
+async def test_a_free_break_needs_no_script_and_names_itself_free(tmp_path: Path) -> None:
+    """A free break carries no script name: validation, page, judge and reset run as they do
+    for a script, and the recording names itself free.
+
+    The wiring mirrors `_play` minus its script load — `_play` loads the script by name and
+    cannot take `None` — with the factory built from the wrong-port script's changes.
+    """
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    plan = dataclasses.replace(_plan(), break_name=None)
+    result = await match.play_match(
+        plan,
+        agent_factory=_factory(client, changes),
+        recorder_dir=tmp_path,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+        breaks_dir=BREAKS,
+    )
+    assert result.recording_path.name.endswith("-free.jsonl")
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+
+    events = read_events(result.recording_path)
+    match_event = next(event for event in events if event["type"] == "match")
+    break_event = next(event for event in events if event["type"] == "break")
+    assert match_event["break"] == "free"
+    assert break_event["break"] == "free"
+
+
+@pytest.mark.anyio
+async def test_a_free_break_that_changes_nothing_ends_the_match(tmp_path: Path) -> None:
+    """A free breaker that invents nothing leaves an empty diff: validation fails on checks_fail,
+    no verdict is reached, and the recording still names itself free."""
+    client = FakeClient(_healthy())
+    plan = dataclasses.replace(_plan(), break_name=None)
+    result = await match.play_match(
+        plan,
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+        recorder_dir=tmp_path,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+        breaks_dir=BREAKS,
+    )
+    assert result.recording_path.name.endswith("-free.jsonl")
+    assert result.validation is not None
+    assert not result.validation.passed
+    assert result.validation.rules["checks_fail"] is False
+    assert result.verdict is None
+
+    events = read_events(result.recording_path)
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["break"] == "free"
+    assert break_event["diff"] == []
+    assert not [event for event in events if event["type"] == "verdict"]
 
 
 def test_load_break_round_trip(tmp_path: Path) -> None:
