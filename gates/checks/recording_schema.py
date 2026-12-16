@@ -90,7 +90,9 @@ def _json_array_problems(path: Path) -> list[str]:
     if not isinstance(parsed, list):
         return [f"{path}: a .json recording must be a JSON array of events"]
     events = cast("list[Any]", parsed)
-    if events and not _is_schema_event(events[0]):
+    if not events:
+        return [f"{path}: is empty"]
+    if not _is_schema_event(events[0]):
         return [f"{path}: the first event is not a schema event"]
     return []
 

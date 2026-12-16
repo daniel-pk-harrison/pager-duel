@@ -158,6 +158,13 @@ def test_an_unparseable_json_recording_fails(tmp_path: Path, capsys: pytest.Capt
     assert "Traceback" not in err
 
 
+def test_an_empty_json_array_recording_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An empty .json array is refused the way an empty .jsonl is."""
+    _write(tmp_path, "recordings/empty.json", "[]")
+    assert GATE["main"](tmp_path) == 1
+    assert "recordings/empty.json" in capsys.readouterr().err
+
+
 def test_a_milestone_pointing_at_a_verdict_less_recording_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
