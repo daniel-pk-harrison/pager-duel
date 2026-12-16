@@ -354,3 +354,46 @@ checker on this checkout: `ruff format --check` (97 files) and `ruff check` clea
 0 errors / 0 warnings / 0 informations, fast suite 321 passed / 8 skipped in 37.75s,
 `gates/run.py` exit 0. This record adds no code; the format check is re-run after this
 commit lands, per the lesson from the plan PR.
+
+### Addendum — the CI failure and the fix (after the review loop)
+
+After the record above was committed, the PR's cluster job failed (CI run 49830145261):
+the new free test timed out at its own setup wait — 8 pods, one per ReplicaSet hash per
+deployment, never Ready within 180s, and the attached pod table was empty. The gate job
+is the aggregator and failed with it.
+
+The failure is not specific to this PR: the cluster job had also failed on main's three
+post-merge runs since the netpol test landed (runs 49800589879, 49824269893,
+49826597167 — the last two on docs-only commits), always at a match test's setup wait,
+always on a pod from the original manifest ReplicaSet — the same ReplicaSet hash appears
+in every run and in this PR's run — stuck Terminating for minutes on the loaded runners.
+
+The mechanism, confirmed on the live cluster during a local control run: each match's
+`play_match` calls `restart_workloads` three times (undo, judge, reset), stamping
+`restartedAt` on every Deployment — each stamp creates a new ReplicaSet and leaves the
+old pod Terminating; the test's finally block re-applies the known-good manifests, one
+more rollout; the session cluster accumulates eight or more ReplicaSets per deployment
+with six Terminating pods mid-match (observed live). The next test's
+`kubectl wait --all` counts the dying pods. Locally termination finishes in seconds — the
+pre-fix control run passed 9 tests in 327s — but on a loaded CI runner it drags past
+180s. `kubectl wait` lists only the pods not Ready at the timeout, so every stuck pod in
+all four failures was a Terminating one.
+
+The fix, on this branch: `wait_ready` now waits only on live pods — `get pods -o json`
+filtered by `deletionTimestamp` — retries transient wait errors until the deadline, and
+attaches the pod-state diagnostics to a timeout, to the deadline, or to an empty
+namespace at the deadline ("no live pod in namespace ..."). The real-path callers
+(`cmd_match`, the probe, the real-shop install) all wait on freshly installed clusters,
+where no pod is dying and the change is a no-op.
+
+The behavior change carries a test that failed before it, per the review loop's rule:
+`test_a_dying_pod_is_not_waited_for` and
+`test_a_namespace_that_never_gains_a_live_pod_times_out_with_the_state_attached`
+(tests/test_cluster.py) failed against the old code — 2 failed, 4 passed in 0.24s, the
+first with the wait targeting `--all` instead of the live pod, the second with DID NOT
+RAISE — and pass after. The integration test `test_wait_ready_outlives_an_empty_namespace`
+(tests/cluster/test_cluster.py) pinned the old empty-namespace message; it now pins the
+new contract, and its waited-its-deadline assertion stands. The first post-fix cluster
+run caught exactly that (8 passed, 1 failed); the run after the update passed 9 tests in
+326s (exit 0), against the pre-fix control's 9 in 327s. Fast suite 323 passed / 8
+skipped; ruff, pyright and gates clean at the branch's final state.
