@@ -1,0 +1,194 @@
+"""The kind cluster lifecycle, the stand-in shop install and the agent identity.
+
+Every function names the kubeconfig it works against; nothing here reads the
+machine's default context. All external commands run as argument arrays via
+subprocess, never as shell strings.
+"""
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+IMAGE = "pager-duel-standin:test"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MANIFESTS_PATH = REPO_ROOT / "shop" / "standin" / "manifests.yaml"
+CATALOG_PATH = REPO_ROOT / "shop" / "standin" / "catalog.json"
+NAMESPACE_PLACEHOLDER = "__NAMESPACE__"
+CATALOG_PLACEHOLDER = "__CATALOG_BLOCK__"
+
+# What the agent identity may do in the shop namespace (design sections 6,
+# 10, 18): reads and the repair/break surface — workloads, services,
+# ConfigMaps, NetworkPolicies, logs and scaling. Explicitly absent: secrets,
+# pods/portforward, pods/exec, pods/attach and services/proxy, so no wildcard
+# ever grants them.
+AGENT_ROLE_RULES: list[dict[str, Any]] = [
+    {
+        "apiGroups": [""],
+        "resources": ["pods", "services", "configmaps", "events", "replicationcontrollers"],
+        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+    },
+    {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get", "list"]},
+    {
+        "apiGroups": ["apps"],
+        "resources": ["deployments", "replicasets", "daemonsets", "statefulsets"],
+        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+    },
+    {
+        "apiGroups": ["apps"],
+        "resources": ["deployments/scale", "replicasets/scale", "statefulsets/scale", "daemonsets/scale"],
+        "verbs": ["get", "update", "patch"],
+    },
+    {
+        "apiGroups": ["batch"],
+        "resources": ["jobs", "cronjobs"],
+        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+    },
+    {
+        "apiGroups": ["networking.k8s.io"],
+        "resources": ["networkpolicies", "ingresses"],
+        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+    },
+]
+
+
+def _run(cmd: list[str], *, stdin: str | None = None, timeout_s: int = 300) -> subprocess.CompletedProcess[str]:
+    """Run one external command as an argument array; raise when it fails."""
+    return subprocess.run(
+        cmd,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=True,
+    )
+
+
+def _kind(*args: str, timeout_s: int = 300) -> str:
+    return _run(["kind", *args], timeout_s=timeout_s).stdout
+
+
+def _kubectl(kubeconfig: Path, *args: str, stdin: str | None = None, timeout_s: int = 120) -> str:
+    return _run(["kubectl", "--kubeconfig", str(kubeconfig), *args], stdin=stdin, timeout_s=timeout_s).stdout
+
+
+def _kind_clusters() -> set[str]:
+    """The clusters kind knows about, by name."""
+    return {line.strip() for line in _kind("get", "clusters").splitlines() if line.strip()}
+
+
+def _cluster_name_from_kubeconfig(kubeconfig: Path) -> str:
+    """The kind cluster a kubeconfig points at, from its context name."""
+    context = _kubectl(kubeconfig, "config", "view", "-o", "jsonpath={.contexts[0].name}").strip()
+    name = context.removeprefix("kind-")
+    if not context.startswith("kind-") or name not in _kind_clusters():
+        raise RuntimeError(f"{kubeconfig} does not point at a kind cluster (context {context!r})")
+    return name
+
+
+def cluster_up(name: str, kubeconfig: Path) -> None:
+    """Create the kind cluster `name` and write its kubeconfig."""
+    kubeconfig.parent.mkdir(parents=True, exist_ok=True)
+    _kind(
+        "create",
+        "cluster",
+        "--name",
+        name,
+        "--kubeconfig",
+        str(kubeconfig),
+        "--wait",
+        "180s",
+        timeout_s=1200,
+    )
+
+
+def cluster_down(name: str, kubeconfig: Path) -> None:
+    """Delete the kind cluster `name` and its kubeconfig, if kind knows it.
+
+    A cluster this code did not create is never deleted: `kind get clusters`
+    is checked first, and an unknown name is a no-op.
+    """
+    if name not in _kind_clusters():
+        return
+    _kind("delete", "cluster", "--name", name, "--kubeconfig", str(kubeconfig), timeout_s=600)
+    if kubeconfig.exists():
+        kubeconfig.unlink()
+
+
+def cluster_status(name: str, kubeconfig: Path) -> str:
+    """Whether kind knows the cluster, and its nodes when it does."""
+    if name not in _kind_clusters():
+        return "missing"
+    return _kubectl(kubeconfig, "get", "nodes")
+
+
+def _render_manifests(namespace: str) -> str:
+    """The stand-in manifests with the namespace and the catalog filled in."""
+    catalog = json.dumps(json.loads(CATALOG_PATH.read_text(encoding="utf-8")), indent=2)
+    catalog_block = "\n".join(f"    {line}" for line in catalog.splitlines())
+    return (
+        MANIFESTS_PATH.read_text(encoding="utf-8")
+        .replace(NAMESPACE_PLACEHOLDER, namespace)
+        # The token line already carries the block scalar's indentation.
+        .replace(f"    {CATALOG_PLACEHOLDER}", catalog_block)
+    )
+
+
+def install_stand_in(kubeconfig: Path, namespace: str = "shop") -> None:
+    """Load the stand-in image into the cluster, then apply the shop manifests."""
+    _kind("load", "docker-image", "--name", _cluster_name_from_kubeconfig(kubeconfig), IMAGE, timeout_s=900)
+    _kubectl(kubeconfig, "apply", "-f", "-", stdin=_render_manifests(namespace))
+
+
+def uninstall_stand_in(kubeconfig: Path, namespace: str) -> None:
+    """Delete everything `install_stand_in` created, the namespace included."""
+    _kubectl(kubeconfig, "delete", "-f", "-", "--ignore-not-found", stdin=_render_manifests(namespace))
+
+
+def wait_ready(kubeconfig: Path, namespace: str, timeout_s: int) -> None:
+    """Block until every pod in the namespace is Ready, or raise on timeout."""
+    _kubectl(
+        kubeconfig,
+        "wait",
+        "--for=condition=Ready",
+        "pods",
+        "--all",
+        "-n",
+        namespace,
+        f"--timeout={timeout_s}s",
+        timeout_s=timeout_s + 60,
+    )
+
+
+def create_agent_rbac(kubeconfig: Path, namespace: str, sa: str = "pager-duel-agent") -> None:
+    """The agent identity: one ServiceAccount and namespace-scoped Role.
+
+    The Role lists resources explicitly — no wildcard — so the denied surface
+    (secrets, pods/portforward, pods/exec, pods/attach, services/proxy) is
+    denied by absence, enforced by the cluster and not by prompts.
+    """
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "apiVersion": "v1",
+                "kind": "ServiceAccount",
+                "metadata": {"name": sa, "namespace": namespace},
+            },
+            {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": sa, "namespace": namespace},
+                "rules": AGENT_ROLE_RULES,
+            },
+            {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": sa, "namespace": namespace},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": sa},
+                "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": namespace}],
+            },
+        ],
+    }
+    _kubectl(kubeconfig, "apply", "-f", "-", stdin=json.dumps(manifest))
