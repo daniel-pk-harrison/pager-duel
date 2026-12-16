@@ -8,13 +8,17 @@ too — the MCP server's endpoint gate is the first gate, not the only one.
 """
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from pager_duel import install, monitoring
+from pager_duel.tools import MONITORING_ENDPOINTS
 
 # What a healthy Prometheus, Jaeger v3 and OpenSearch answer, for the fakes.
 _ENVELOPE: dict[str, Any] = {"status": "success", "data": [], "hits": {"hits": []}}
@@ -33,6 +37,15 @@ class FakeForward:
         self.local_port = 0
         self._httpd: HTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._exited = False
+
+    def poll(self) -> int | None:
+        """Whether the forward's process has exited, like the real one's."""
+        return 1 if self._exited else None
+
+    def die(self) -> None:
+        """Simulate the tunnel's process exiting after it had bound."""
+        self._exited = True
 
     def serve(self) -> None:
         forward = self
@@ -117,6 +130,123 @@ def test_off_list_endpoint_is_refused_before_network() -> None:
     finally:
         reader.stop()
     assert forward.requests == []
+
+
+def test_every_health_probe_travels_the_fixed_endpoint_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """health()'s probes pass the same endpoint gate the agents' queries do: a probe off the list is refused and health goes false."""
+
+    def fake_status_read(*args: object, **kwargs: object) -> SimpleNamespace:
+        listing = (
+            '{"status": {"numberReady": 1, "desiredNumberScheduled": 1, "readyReplicas": 1}, "spec": {"replicas": 1}}'
+        )
+        return SimpleNamespace(stdout=listing)
+
+    monkeypatch.setattr(monitoring.subprocess, "run", fake_status_read)
+    reader, forward = _fake_reader({})
+    try:
+        health = reader.health()
+    finally:
+        reader.stop()
+    assert all(health.values()), f"a probe was refused or a workload unread: {health}"
+    probed = {path.partition("?")[0] for _, path in forward.requests}
+    listed = {path for paths in MONITORING_ENDPOINTS.values() for path in paths}
+    assert probed <= listed
+
+
+def test_a_forward_that_never_binds_terminates_its_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bind that never completes ends its kubectl process before the call raises; nothing outlives the failed call."""
+
+    class _NeverBindingProcess:
+        def __init__(self) -> None:
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    process = _NeverBindingProcess()
+
+    def fake_popen(*args: object, **kwargs: object) -> _NeverBindingProcess:
+        return process
+
+    monkeypatch.setattr(monitoring.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(monitoring, "FORWARD_BIND_TIMEOUT_S", 0.3)
+    reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE)
+    try:
+        with pytest.raises(RuntimeError, match="never came up"):
+            reader.metrics("/api/v1/query?query=up")
+    finally:
+        reader.stop()
+    assert process.terminated is True
+
+
+def test_a_forward_that_died_after_binding_is_replaced_on_the_next_query() -> None:
+    """A cached forward whose process exited is evicted, so the next query establishes a fresh one."""
+    forwards: list[FakeForward] = []
+
+    def make_forward(service: str, port: int) -> FakeForward:
+        forward = FakeForward({"/api/v1/query": {"status": "success", "data": {"result": []}}})
+        forward.serve()
+        forwards.append(forward)
+        return forward
+
+    reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE, forward_factory=make_forward)
+    try:
+        reader.metrics("/api/v1/query?query=up")
+        assert len(forwards) == 1
+        forwards[0].die()
+        reader.metrics("/api/v1/query?query=up")
+        assert len(forwards) == 2, "the dead forward was reused instead of replaced"
+        assert forwards[1].requests == [("GET", "/api/v1/query?query=up")]
+    finally:
+        reader.stop()
+    for forward in forwards:
+        forward.stop()
+
+
+def test_stop_attempts_every_forward_and_reraises_the_first_failure() -> None:
+    """One forward whose stop() raises must not leak the rest: every forward is attempted, the map cleared, then the first error re-raised."""
+    stopped: list[str] = []
+    failure = RuntimeError("the port-forward would not die")
+
+    class _DeadEndForward:
+        """A forward listening on nothing: every query fails fast, yet the forward stays cached."""
+
+        def __init__(self, service: str, dead_port: int) -> None:
+            self._service = service
+            self.local_port = dead_port
+
+        def poll(self) -> int | None:
+            return None
+
+        def stop(self) -> None:
+            stopped.append(self._service)
+            if self._service == "prometheus":
+                raise failure
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+
+    def make_forward(service: str, port: int) -> _DeadEndForward:
+        return _DeadEndForward(service, dead_port)
+
+    reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE, forward_factory=make_forward)
+    for query, ask in (
+        ("/api/v1/query?query=up", reader.metrics),
+        ("/jaeger/ui/api/v3/services", reader.traces),
+        ("/_search?q=*:*", reader.logs),
+    ):
+        with pytest.raises(httpx.ConnectError):
+            ask(query)
+    with pytest.raises(RuntimeError) as raised:
+        reader.stop()
+    assert raised.value is failure
+    assert stopped == ["prometheus", "jaeger", "opensearch"]
+    reader.stop()
+    assert stopped == ["prometheus", "jaeger", "opensearch"], "the forwards were stopped twice: the map was not cleared"
 
 
 def test_metric_query_returns_data(real_shop: None) -> None:

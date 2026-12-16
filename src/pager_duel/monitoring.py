@@ -53,6 +53,10 @@ class Forward(Protocol):
 
     local_port: int
 
+    def poll(self) -> int | None:
+        """Whether the forward's process has exited, as `subprocess.Popen.poll` reports it."""
+        ...
+
     def stop(self) -> None: ...
 
 
@@ -68,12 +72,16 @@ def _tool_services() -> dict[str, tuple[str, int]]:
 
 _TOOL_SERVICES = _tool_services()
 
-# One on-list probe per query tool, for health(): the same fixed endpoints the
-# agents query through, so the probe and the query can never drift apart.
-_HEALTH_PROBES = {
-    "metric_query": "/api/v1/query?query=up",
-    "trace_query": "/jaeger/ui/api/v3/services",
-    "log_query": "/_search?q=*:*",
+# One probe per query tool, for health(): each path is picked from that tool's
+# entry in tools.MONITORING_ENDPOINTS — the same fixed list the gate checks —
+# with the smallest query string that proves the store is answering. The trace
+# probe uses the services endpoint (index 2), the one that needs no parameters;
+# the others take their tool's first endpoint. Picking from the list, rather
+# than repeating path literals here, is what keeps probe and gate from drifting.
+_HEALTH_PROBES: dict[str, str] = {
+    "metric_query": f"{MONITORING_ENDPOINTS['metric_query'][0]}?query=up",
+    "trace_query": MONITORING_ENDPOINTS["trace_query"][2],
+    "log_query": f"{MONITORING_ENDPOINTS['log_query'][0]}?q=*:*",
 }
 
 
@@ -112,16 +120,25 @@ class _KubectlForward:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + FORWARD_BIND_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._process.poll() is not None:
-                raise RuntimeError(f"the port-forward to {service} exited before it bound")
-            try:
-                with socket.create_connection(("127.0.0.1", self.local_port), timeout=1.0):
-                    return
-            except OSError:
-                time.sleep(0.25)
-        raise RuntimeError(f"the port-forward to {service} never came up")
+        try:
+            deadline = time.monotonic() + FORWARD_BIND_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if self._process.poll() is not None:
+                    raise RuntimeError(f"the port-forward to {service} exited before it bound")
+                try:
+                    with socket.create_connection(("127.0.0.1", self.local_port), timeout=1.0):
+                        return
+                except OSError:
+                    time.sleep(0.25)
+            raise RuntimeError(f"the port-forward to {service} never came up")
+        except RuntimeError:
+            # The forward never made it into the reader's map, so stop() cannot reach it:
+            # end the process here, or it outlives the failed call.
+            self._process.terminate()
+            raise
+
+    def poll(self) -> int | None:
+        return self._process.poll()
 
     def stop(self) -> None:
         self._process.terminate()
@@ -172,12 +189,23 @@ class MonitoringReaderImpl:
             }
 
     def stop(self) -> None:
-        """End every port-forward this reader started; after it, the reader answers nothing."""
+        """End every port-forward this reader started; after it, the reader answers nothing.
+
+        Every forward is attempted and the map cleared even if one stop() raises;
+        the first failure is re-raised once the rest are done.
+        """
         with self._lock:
             self._stopped = True
+            first_failure: BaseException | None = None
             for forward in self._forwards.values():
-                forward.stop()
+                try:
+                    forward.stop()
+                except Exception as err:  # noqa: BLE001 - one stuck forward must not leak the rest
+                    if first_failure is None:
+                        first_failure = err
             self._forwards.clear()
+            if first_failure is not None:
+                raise first_failure
 
     def _query(self, tool: str, query: str) -> dict[str, Any]:
         """One read-only GET against a fixed endpoint, through the service's port-forward."""
@@ -195,7 +223,11 @@ class MonitoringReaderImpl:
     def _forward_for(self, service: str, port: int) -> Forward:
         existing = self._forwards.get(service)
         if existing is not None:
-            return existing
+            if existing.poll() is None:
+                return existing
+            # The tunnel's process died after binding; evict it so the next call
+            # establishes a fresh one, instead of failing on the dead tunnel forever.
+            del self._forwards[service]
         if self._forward_factory is not None:
             forward = self._forward_factory(service, port)
         else:
