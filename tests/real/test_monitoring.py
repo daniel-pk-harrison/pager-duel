@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from pager_duel import install, monitoring
-from pager_duel.tools import MONITORING_ENDPOINTS
+from pager_duel.tools import MONITORING_ENDPOINTS, MONITORING_EXAMPLES
 
 # What a healthy Prometheus, Jaeger v3 and OpenSearch answer, for the fakes.
 _ENVELOPE: dict[str, Any] = {"status": "success", "data": [], "hits": {"hits": []}}
@@ -102,15 +102,44 @@ def _fake_reader(payloads: dict[str, Any]) -> tuple[monitoring.MonitoringReaderI
 
 def test_trace_query_uses_v3() -> None:
     """The trace query leaves through the v3 API path, and the older API is refused inside the reader."""
-    reader, forward = _fake_reader({"/jaeger/ui/api/v3/traces": {"data": [{"traceID": "abc"}]}})
+    reader, forward = _fake_reader(
+        {"/jaeger/ui/api/v3/traces": {"result": {"resourceSpans": [{"resource": {"attributes": []}}]}}}
+    )
     try:
-        traces = reader.traces("/jaeger/ui/api/v3/traces?service=frontend&limit=5")
+        traces = reader.traces("/jaeger/ui/api/v3/traces?query.serviceName=frontend&query.searchDepth=5")
         with pytest.raises(monitoring.MonitoringRefused):
             reader.traces("/api/traces?service=frontend")
     finally:
         reader.stop()
-    assert traces == [{"traceID": "abc"}]
-    assert forward.requests == [("GET", "/jaeger/ui/api/v3/traces?service=frontend&limit=5")]
+    assert traces == [{"resource": {"attributes": []}}]
+    assert forward.requests == [("GET", "/jaeger/ui/api/v3/traces?query.serviceName=frontend&query.searchDepth=5")]
+
+
+_ENVELOPE_CASES: list[tuple[str, dict[str, Any], list[Any]]] = [
+    (
+        "/jaeger/ui/api/v3/traces",
+        {"result": {"resourceSpans": [{"resource": {"attributes": []}}]}},
+        [{"resource": {"attributes": []}}],
+    ),
+    ("/jaeger/ui/api/v3/trace-summaries", {"summaries": [{"traceID": "abc"}]}, [{"traceID": "abc"}]),
+    ("/jaeger/ui/api/v3/services", {"services": ["frontend"]}, ["frontend"]),
+    ("/jaeger/ui/api/v3/operations", {"operations": [{"name": "GET"}]}, [{"name": "GET"}]),
+]
+
+
+@pytest.mark.parametrize(("path", "payload", "expected"), _ENVELOPE_CASES)
+def test_traces_returns_each_v3_endpoint_s_list(path: str, payload: dict[str, Any], expected: list[Any]) -> None:
+    """Each allowed trace endpoint answers in its own v3 envelope, and the reader hands back that list and nothing else."""
+    reader, _ = _fake_reader({path: payload})
+    try:
+        assert reader.traces(path) == expected
+    finally:
+        reader.stop()
+
+
+def test_the_envelope_map_covers_exactly_the_allowed_trace_endpoints() -> None:
+    """The reader's envelope map and the gate's fixed list are one to one, so an endpoint cannot join the list unhandled."""
+    assert set(monitoring.TRACE_ENVELOPES) == set(MONITORING_ENDPOINTS["trace_query"])
 
 
 def test_off_list_endpoint_is_refused_before_network() -> None:
@@ -267,6 +296,20 @@ def test_log_query_returns_data(real_shop: None) -> None:
     finally:
         reader.stop()
     assert isinstance(entries, list)
+
+
+def test_the_description_examples_return_data(real_shop: None) -> None:
+    """Each monitoring tool's description teaches its example query; on the installed stack each one comes back with data."""
+    reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE)
+    try:
+        series = reader.metrics(MONITORING_EXAMPLES["metric_query"])
+        traces = reader.traces(MONITORING_EXAMPLES["trace_query"])
+        entries = reader.logs(MONITORING_EXAMPLES["log_query"])
+    finally:
+        reader.stop()
+    assert series, "the metric example returned no series"
+    assert traces, "the trace example returned no traces"
+    assert entries, "the log example returned no entries"
 
 
 def test_health_reports_every_inventory_component(real_shop: None) -> None:
