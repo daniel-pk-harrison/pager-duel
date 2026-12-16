@@ -4,6 +4,7 @@ Every call goes through the real MCP protocol layer, in memory, so the allowlist
 tested where it is enforced: inside the server, deny by default.
 """
 
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -200,9 +201,12 @@ async def test_endpoint_refusals_name_every_allowed_path(tool: str) -> None:
     for query in ("api/v3/traces", "/api/traces?service=frontend"):
         result = await _call(oncall, tool, {"query": query})
         assert result.is_error, query
-        text = _text(result)
-        for path in MONITORING_ENDPOINTS[tool]:
-            assert path in text, (tool, query, path)
+        # An exact tail of the message the model sees, not a substring of the
+        # payload: one allowed path hides inside another ("/api/v1/query" in
+        # "/api/v1/query_range"), so a substring check can pass without the
+        # list being there at all.
+        allowed = "Allowed paths: " + ", ".join(MONITORING_ENDPOINTS[tool])
+        assert json.loads(_text(result))["refused"].endswith(allowed), (tool, query)
     assert reader.calls == []
 
 
@@ -212,10 +216,11 @@ async def test_monitoring_descriptions_name_the_allowed_addresses() -> None:
     oncall = make_server(FakeKubeClient(), NS, "oncall", INVENTORY, FakeReader())
     descriptions = await _tool_descriptions(oncall)
     for tool in MONITORING_EXAMPLES:
-        description = descriptions[tool]
-        for path in MONITORING_ENDPOINTS[tool]:
-            assert path in description, tool
-        assert MONITORING_EXAMPLES[tool] in description, tool
+        # The exact tail — every allowed path in order, then the example. A
+        # substring check could pass on the example alone: the log example
+        # "/_search?q=*:*" contains its only allowed path.
+        allowed = "Allowed paths: " + ", ".join(MONITORING_ENDPOINTS[tool])
+        assert descriptions[tool].endswith(f"{allowed}. Example: {MONITORING_EXAMPLES[tool]}."), tool
 
 
 @pytest.mark.anyio
