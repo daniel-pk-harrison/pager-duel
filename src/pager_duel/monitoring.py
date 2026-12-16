@@ -88,7 +88,7 @@ _HEALTH_PROBES: dict[str, str] = {
 # reader's copy of what each one returns. A test pins this map to the same
 # fixed list the gate checks, one key per endpoint, so an endpoint cannot join
 # the list unhandled or be handled off-list.
-_TRACE_ENVELOPES: dict[str, tuple[str, ...]] = {
+TRACE_ENVELOPES: dict[str, tuple[str, ...]] = {
     "/jaeger/ui/api/v3/traces": ("result", "resourceSpans"),
     "/jaeger/ui/api/v3/trace-summaries": ("summaries",),
     "/jaeger/ui/api/v3/services": ("services",),
@@ -187,7 +187,7 @@ class MonitoringReaderImpl:
 
     def traces(self, query: str) -> list[dict[str, Any]]:
         payload: Any = self._query("trace_query", query)
-        for key in _TRACE_ENVELOPES[query.partition("?")[0]]:
+        for key in TRACE_ENVELOPES[query.partition("?")[0]]:
             payload = payload[key]
         return payload
 

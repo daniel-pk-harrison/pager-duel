@@ -115,19 +115,19 @@ def test_trace_query_uses_v3() -> None:
     assert forward.requests == [("GET", "/jaeger/ui/api/v3/traces?query.serviceName=frontend&query.searchDepth=5")]
 
 
-@pytest.mark.parametrize(
-    ("path", "payload", "expected"),
-    [
-        (
-            "/jaeger/ui/api/v3/traces",
-            {"result": {"resourceSpans": [{"resource": {"attributes": []}}]}},
-            [{"resource": {"attributes": []}}],
-        ),
-        ("/jaeger/ui/api/v3/trace-summaries", {"summaries": [{"traceID": "abc"}]}, [{"traceID": "abc"}]),
-        ("/jaeger/ui/api/v3/services", {"services": ["frontend"]}, ["frontend"]),
-        ("/jaeger/ui/api/v3/operations", {"operations": [{"name": "GET"}]}, [{"name": "GET"}]),
-    ],
-)
+_ENVELOPE_CASES: list[tuple[str, dict[str, Any], list[Any]]] = [
+    (
+        "/jaeger/ui/api/v3/traces",
+        {"result": {"resourceSpans": [{"resource": {"attributes": []}}]}},
+        [{"resource": {"attributes": []}}],
+    ),
+    ("/jaeger/ui/api/v3/trace-summaries", {"summaries": [{"traceID": "abc"}]}, [{"traceID": "abc"}]),
+    ("/jaeger/ui/api/v3/services", {"services": ["frontend"]}, ["frontend"]),
+    ("/jaeger/ui/api/v3/operations", {"operations": [{"name": "GET"}]}, [{"name": "GET"}]),
+]
+
+
+@pytest.mark.parametrize(("path", "payload", "expected"), _ENVELOPE_CASES)
 def test_traces_returns_each_v3_endpoint_s_list(path: str, payload: dict[str, Any], expected: list[Any]) -> None:
     """Each allowed trace endpoint answers in its own v3 envelope, and the reader hands back that list and nothing else."""
     reader, _ = _fake_reader({path: payload})
@@ -139,7 +139,7 @@ def test_traces_returns_each_v3_endpoint_s_list(path: str, payload: dict[str, An
 
 def test_the_envelope_map_covers_exactly_the_allowed_trace_endpoints() -> None:
     """The reader's envelope map and the gate's fixed list are one to one, so an endpoint cannot join the list unhandled."""
-    assert set(monitoring._TRACE_ENVELOPES) == set(MONITORING_ENDPOINTS["trace_query"])
+    assert set(monitoring.TRACE_ENVELOPES) == set(MONITORING_ENDPOINTS["trace_query"])
 
 
 def test_off_list_endpoint_is_refused_before_network() -> None:
