@@ -150,6 +150,8 @@ async def _play(
     teardown: Callable[[], None] | None = None,
     keep_cluster: bool = False,
 ) -> match.MatchResult:
+    if plan.break_name is None:
+        raise ValueError("_play plays a scripted match; the free-break tests call play_match directly")
     changes = match.load_break(plan.break_name, BREAKS)
     return await match.play_match(
         plan,
