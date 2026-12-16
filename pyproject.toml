@@ -5,7 +5,11 @@ description = "One AI agent breaks a live Kubernetes shop. Another is on call."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.15"
-dependencies = ["httpx>=0.29.0,<0.30"]
+dependencies = [
+    "httpx>=0.29.0,<0.30",
+    "kubernetes>=37.0.3,<38",
+    "mcp>=2.3.0,<3",
+]
 
 [dependency-groups]
 dev = ["prek", "pyright", "pytest", "ruff", "zizmor"]
