@@ -7,6 +7,11 @@ project's own. The scripted match's breaker applies the break script determinist
 the on-call side is a real model on the local server. Customer checks run through a
 fresh port-forward per round, so the Service is resolved again every round and a break
 that repoints it fails the round it landed in.
+
+`match --shop real` plays on the installed demo shop: the monitoring reader is wired
+in, so regression measurements include the monitoring stack's health, and the
+off-limits inventory comes from the install. The stand-in match keeps the
+replica-count stub and the empty inventory.
 """
 
 import argparse
@@ -24,15 +29,17 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+import yaml
 from mcp.server import Server
 
-from pager_duel import cluster, kubeclient, match, snapshot
+from pager_duel import cluster, install, kubeclient, match, monitoring, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
 from pager_duel.models import LocalOpenAIAdapter, Usage
 from pager_duel.recording import append_event, read_events
+from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change, apply_diff, capture
-from pager_duel.tools import Side, make_server
+from pager_duel.tools import MonitoringReader, Side, make_server
 
 LOCAL_MODEL = "qwen4-35b"
 """The one model milestone 1 plays with: the local server's standard Qwen4."""
@@ -52,8 +59,15 @@ SCRIPTED_BREAKER = "scripted"
 
 REPO_ROOT = cluster.REPO_ROOT
 SHOP_CHECKS = REPO_ROOT / "shop" / "standin" / "checks.json"
+REAL_CHECKS = REPO_ROOT / "shop" / "real" / "checks.json"
+INVENTORY_PATH = REPO_ROOT / "shop" / "real" / "inventory.yaml"
 BREAKS_DIR = REPO_ROOT / "breaks"
 RECORDINGS_DIR = REPO_ROOT / "recordings"
+
+FRONTEND_PROXY_SERVICE = "frontend-proxy"
+"""The real shop's storefront proxy: the customer checks and the match's checks run through it."""
+
+FRONTEND_PROXY_PORT = 8080
 
 FORWARD_BIND_TIMEOUT_S = 20.0
 """How long a round waits for its port-forward to bind before recording itself failed."""
@@ -201,6 +215,51 @@ def _replica_regressions(admin: kubeclient.KubernetesClient) -> list[str]:
     return []
 
 
+def _real_regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader) -> list[str]:
+    """The real shop's regression surface: the replica counts plus the monitoring stack's health."""
+    measured = _replica_regressions(admin)
+    if not all(reader.health().values()):
+        measured.append("monitoring-health")
+    return measured
+
+
+def _regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader | None) -> Callable[[], list[str]]:
+    """The match's regression measurement: the replica-count stub for the stand-in, health included for the real shop."""
+    if reader is None:
+        return lambda: _replica_regressions(admin)
+    return lambda: _real_regressions(admin, reader)
+
+
+def _real_inventory() -> frozenset[str]:
+    """The real shop's off-limits inventory, as the install wrote it (design section 6).
+
+    The file's shape is validated strictly: a hand-edited or corrupted file is a
+    clear error naming the file and the problem, never a half-read inventory. A
+    string `offLimits` would otherwise pass as a set of single characters and
+    quietly stop protecting the off-limits resources.
+    """
+    # A corrupted file is one clear ValueError the match command prints and exits on;
+    # that is why a wrong type here is a ValueError and not a TypeError.
+    parsed: object = yaml.safe_load(INVENTORY_PATH.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{INVENTORY_PATH} does not parse to a mapping")  # noqa: TRY004
+    mapping = cast("dict[str, Any]", parsed)
+    raw_limits = mapping.get("offLimits")
+    if not isinstance(raw_limits, list):
+        raise ValueError(f"{INVENTORY_PATH} has no offLimits list")  # noqa: TRY004
+    entries = cast("list[object]", raw_limits)
+    inventory: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f"{INVENTORY_PATH} offLimits entry is not a string: {entry!r}")  # noqa: TRY004
+        try:
+            parse_resource_id(entry)
+        except ValueError as err:
+            raise ValueError(f"{INVENTORY_PATH} offLimits: {err}") from err
+        inventory.append(entry)
+    return frozenset(inventory)
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -254,22 +313,35 @@ def cmd_match(args: argparse.Namespace) -> int:
         changes = match.load_break(args.break_name, BREAKS_DIR)
         prompt_sha256 = hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
         cluster.cluster_up(name, kubeconfig)
-        cluster.install_stand_in(kubeconfig, NAMESPACE)
-        cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
+        if args.shop == "real":
+            # install_real waits for readiness itself and writes the install's data files.
+            install.install_real(kubeconfig)
+            inventory = _real_inventory()
+            checks_path = REAL_CHECKS
+            frontend = (FRONTEND_PROXY_SERVICE, FRONTEND_PROXY_PORT)
+        else:
+            cluster.install_stand_in(kubeconfig, NAMESPACE)
+            cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
+            inventory: frozenset[str] = frozenset()
+            checks_path = SHOP_CHECKS
+            frontend = (FRONTEND_SERVICE, FRONTEND_PORT)
         cluster.create_agent_rbac(kubeconfig, NAMESPACE)
         plan = match.MatchPlan(
             break_name=args.break_name,
-            checks_path=SHOP_CHECKS,
+            checks_path=checks_path,
             breaker_model=SCRIPTED_BREAKER,
             oncall_model=oncall_model,
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
-            inventory=frozenset(),
+            inventory=inventory,
         )
         admin, agent = kubeclient.build_clients(
             kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
+        reader: MonitoringReader | None = (
+            monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
+        )
         try:
             result = asyncio.run(
                 match.play_match(
@@ -278,8 +350,9 @@ def cmd_match(args: argparse.Namespace) -> int:
                     recorder_dir=RECORDINGS_DIR,
                     kubeconfig=kubeconfig,
                     client_factory=lambda: (admin, agent),
-                    check_runner=service_forward_round(kubeconfig, NAMESPACE, FRONTEND_SERVICE, FRONTEND_PORT),
-                    regressions=lambda: _replica_regressions(admin),
+                    check_runner=service_forward_round(kubeconfig, NAMESPACE, *frontend),
+                    regressions=_regressions(admin, reader),
+                    monitoring=reader,
                     keep_cluster=args.keep,
                     breaks_dir=BREAKS_DIR,
                 )
@@ -287,6 +360,12 @@ def cmd_match(args: argparse.Namespace) -> int:
         except (OSError, ValueError, match.MatchError) as err:
             print(f"error: {err}", file=sys.stderr)
             return 1
+        finally:
+            if reader is not None:
+                try:
+                    reader.stop()
+                except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
+                    print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
     except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
@@ -403,6 +482,12 @@ def build_parser() -> argparse.ArgumentParser:
     match_parser.add_argument("--break", dest="break_name", required=True, help="the break script's name under breaks/")
     match_parser.add_argument(
         "--on-call", dest="on_call", required=True, help="the on-call model (milestone 1: qwen4-35b)"
+    )
+    match_parser.add_argument(
+        "--shop",
+        choices=("standin", "real"),
+        default="standin",
+        help="which shop the match plays on: the stand-in, or the installed demo shop (default: %(default)s)",
     )
     match_parser.add_argument("--keep", action="store_true", help="keep the cluster after the match, for debugging")
     _add_shared(match_parser)
