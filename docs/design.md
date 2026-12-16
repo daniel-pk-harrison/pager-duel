@@ -395,8 +395,10 @@ a hosted run needs an explicit flag and a cap.
 One JSONL file per match in `recordings/`, append-only, one typed event per line,
 with a schema version in the first line:
 
-- `match`: plan, models on both sides with the server-reported names, prompt
-  versions, limits, cluster and chart versions, install overrides;
+- `match`: plan, the requested model names on both sides — the event is
+  written before any model call, so the names the server answered with ride
+  every `steps` event instead — prompt versions, limits, cluster and chart
+  versions, install overrides;
 - `health`: the healthy-start check results;
 - `break`: the proposal, the net diff, validation results with evidence,
   and the no-action run kept with it;

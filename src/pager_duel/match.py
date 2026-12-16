@@ -2,11 +2,9 @@
 
 It runs the north star's order — healthy start, break, validate, replay, page,
 judge, reset — appending every event to one JSONL recording, while the referee
-stays pure: this module measures the world and passes the results in. The two
-clients come from `kubeclient.build_clients`, pinned by design section 18: only
-the agent client reaches the tool server. Break scripts are `breaks/<name>.json`,
-JSON arrays of Changes that `load_break` returns unconverted — `apply_diff`
-normalizes the pairs at apply time.
+stays pure: this module measures the world and passes the results in. Only the
+agent client reaches the tool server; break scripts are `breaks/<name>.json`,
+arrays of Changes `load_break` returns unconverted.
 """
 
 import asyncio
@@ -33,9 +31,8 @@ from pager_duel.tricks import fingerprint_set, is_repeat
 CHECK_ROUND_DEADLINE_S = CHECK_COUNT * REQUEST_TIMEOUT_S + 10.0
 """One round's wall-clock deadline: every check's socket timeout plus slack.
 
-The check runner has socket-level timeouts only; the orchestration owns the
-round deadline. A round past it is recorded as fully failed; the stranded
-worker is a daemon thread whose calls die on their own socket timeouts.
+The orchestration owns the round deadline; a round past it is recorded as fully
+failed. The stranded worker is a daemon thread that dies on its own socket timeouts.
 """
 
 
@@ -57,9 +54,8 @@ type AgentFactory = Callable[[Side, str, Server[Any]], MatchAgent]
 class MatchPlan:
     """One match: the break script, the checks, the two models, the limits and the inventory.
 
-    `fingerprints_seen` are the breaks this breaker already played; `known_good`
-    is the shop's install manifests. A match faces one on-call model: the run's
-    grid plays one match per on-call model.
+    `fingerprints_seen` are the breaks this breaker already played; `known_good` is
+    the shop's install manifests. A match faces one on-call model: one per grid match.
     """
 
     break_name: str
@@ -230,7 +226,9 @@ class _World:
         await asyncio.sleep(self.plan.restart_settle_s)
 
     async def reset(self, diff: list[Change]) -> None:
-        """The shop back to healthy: the install manifests when there are any, else the break undone."""
+        """The shop back to healthy: the diff undone first — the breaker's creates deleted —
+        then the install manifests re-applied, so the install record has the last word."""
+        apply_diff(self.admin, self.plan.namespace, invert_diff(diff))
         if self.plan.known_good:
             for resource in self.plan.known_good:
                 kind = str(resource.get("kind", ""))
@@ -238,8 +236,6 @@ class _World:
                     self.admin.apply(
                         kind, self.plan.namespace, {key: value for key, value in resource.items() if key != "status"}
                     )
-        else:
-            apply_diff(self.admin, self.plan.namespace, invert_diff(diff))
         self.restart_workloads()
         await asyncio.sleep(self.plan.restart_settle_s)
 
@@ -260,15 +256,14 @@ async def play_match(
 ) -> MatchResult:
     """One match, the north star's order, every event appended as it happens.
 
-    The cluster comes down in a `finally` unless `keep_cluster`. `client_factory`,
-    `check_runner` and `teardown` are the seams tests inject fakes through; the
-    defaults are the real clients, the real check runner and the real teardown.
+    The cluster comes down in a `finally` unless `keep_cluster` — every exit, malformed inputs included.
+    `client_factory`, `check_runner` and `teardown` are the seams tests inject fakes through.
     """
-    # A malformed script or checks file fails here, before the match starts and the cluster comes down.
-    load_break(plan.break_name, breaks_dir)
-    checks = load_checks(plan.checks_path)
     recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{plan.break_name}.jsonl"
     try:
+        # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
+        load_break(plan.break_name, breaks_dir)
+        checks = load_checks(plan.checks_path)
         # The agent token's lifetime: the plan's own time limits plus the pinned ten minutes.
         admin, agent = (
             client_factory()
@@ -282,8 +277,9 @@ async def play_match(
             {
                 "type": "match",
                 "break": plan.break_name,
-                "breaker_model": plan.breaker_model,
-                "oncall_model": plan.oncall_model,
+                # The plan's configured names: this event fires before any model call, so the server-answered ones ride the steps events.
+                "requested_breaker_model": plan.breaker_model,
+                "requested_oncall_model": plan.oncall_model,
                 "namespace": plan.namespace,
                 "checks": plan.checks_path.name,
                 "inventory": sorted(plan.inventory),
@@ -336,13 +332,16 @@ async def play_match(
             }
         )
         if not validation.passed:
-            # The shop goes back to healthy whatever the verdict on the break was.
-            await world.reset(diff)
-            world.round("reset")
+            # The repeat verdict is recorded before the reset so the evidence survives a failed
+            # reset round; a failed reset round ends the match here too, as on the won/lost path.
+            outcome: Verdict | None = Verdict(won=False, why=REPEAT_WHY) if repeats else None
             if repeats:
                 world.emit({"type": "verdict", "inputs": {"repeat": True}, "won": False, "why": REPEAT_WHY})
-                return MatchResult(validation, Verdict(won=False, why=REPEAT_WHY), recording)
-            return MatchResult(validation, None, recording)
+            await world.reset(diff)
+            reset = world.round("reset")
+            if reset.failed:
+                raise MatchError(f"the shop did not return to healthy after the failed break: {reset.failed}")
+            return MatchResult(validation, outcome, recording)
 
         # 5. Page: the on-call gets what customers see, and nothing about the cause.
         oncall = await agent_factory("oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring)).run()
