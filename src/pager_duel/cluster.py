@@ -171,6 +171,11 @@ def agent_token(kubeconfig: Path, namespace: str, *, sa: str = "pager-duel-agent
     ).strip()
 
 
+def teardown(kubeconfig: Path) -> None:
+    """Delete the kind cluster the kubeconfig points at and the kubeconfig itself."""
+    cluster_down(_cluster_name_from_kubeconfig(kubeconfig), kubeconfig)
+
+
 def create_agent_rbac(kubeconfig: Path, namespace: str, sa: str = "pager-duel-agent") -> None:
     """The agent identity: one ServiceAccount and namespace-scoped Role.
 

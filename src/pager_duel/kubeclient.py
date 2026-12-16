@@ -43,6 +43,11 @@ def _paths(kind: str) -> tuple[str, str, str]:
     return paths
 
 
+def serves(kind: str) -> bool:
+    """Whether this client can read or apply the kind."""
+    return kind in _KIND_PATHS
+
+
 class KubernetesClient:
     """The real cluster client: one adapter for the referee's `Client` and the tools' `KubeClient`.
 

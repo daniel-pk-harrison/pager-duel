@@ -98,6 +98,8 @@ src/pager_duel/
   tools.py        the MCP server: allowlisted cluster and observability tools
   models.py       thin provider adapters; SDK types stop here
   kubeclient.py   the real Kubernetes client: one adapter for snapshot and tools
+  snapshot.py     the namespace snapshot, net diff and Changes
+  match.py        the match state machine and the break-script loader
   recording.py    the JSONL event log and its schema
   ledger.py       the SQLite run ledger: status, resume, budget
   results.py      tables and margins of error from recordings
