@@ -49,14 +49,20 @@ def test_gate_files_need_the_owner(
 
 
 def test_size_ignores_lockfiles_recordings_and_reviews(policy: ModuleType) -> None:
-    generated = [policy.Change("A", path, 5000) for path in ("uv.lock", "recordings/m1.jsonl", "docs/reviews/a.md")]
+    generated = [
+        policy.Change("A", path, 5000)
+        for path in ("uv.lock", "recordings/m1.jsonl", "site/public/recordings/m1.json", "docs/reviews/a.md")
+    ]
     assert not policy.check_size([policy.Change("M", "src/a.py", 800), *generated])
     assert policy.check_size([policy.Change("M", "src/a.py", 801)])
+    assert policy.check_size([policy.Change("A", "src/pager_duel/recordings/reader.py", 801)])
 
 
 def test_review_record_needs_all_three_parts(policy: ModuleType, tmp_path: Path) -> None:
     changes = [policy.Change("A", "docs/reviews/topic.md")]
     write(tmp_path, "docs/reviews/topic.md", RECORD)
+    assert not policy.check_record(changes, tmp_path)
+    write(tmp_path, "docs/reviews/topic.md", RECORD.replace("## Review\n", "## Review\n\n## Findings\n"))
     assert not policy.check_record(changes, tmp_path)
     write(tmp_path, "docs/reviews/topic.md", RECORD.replace("Confirmed.", ""))
     assert policy.check_record(changes, tmp_path) == ["docs/reviews/topic.md: section `## Check` is missing or empty"]

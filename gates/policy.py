@@ -23,7 +23,7 @@ TITLE = re.compile(r"(feat|fix|refactor|perf|docs|test|ci|build|chore|revert)(\(
 CREDIT = re.compile(r"^Assisted-by: \S.*$", re.MULTILINE)
 RECORD_PARTS = ("Review", "Check", "Response")
 # Not counted in a pull request's size: files nobody reads line by line.
-UNCOUNTED = ("uv.lock", "**/pnpm-lock.yaml", "pnpm-lock.yaml", "recordings/**", "docs/reviews/**")
+UNCOUNTED = ("uv.lock", "**/pnpm-lock.yaml", "**/recordings/**/*.json", "**/recordings/**/*.jsonl", "docs/reviews/**")
 NEW_GATES = "gates/checks/**"
 MILESTONE = re.compile(r"docs/milestones/([1-5])\.md")
 
@@ -81,8 +81,8 @@ def check_size(changes: list[Change]) -> list[str]:
 
 
 def sections(text: str) -> dict[str, str]:
-    """Split Markdown into its `## ` sections."""
-    parts = re.split(r"^## +(.+?) *$", text, flags=re.MULTILINE)
+    """Split a review record into its parts. Other headings belong to the text under them."""
+    parts = re.split(rf"^## +({'|'.join(RECORD_PARTS)}) *$", text, flags=re.MULTILINE)
     return dict(zip(parts[1::2], (part.strip() for part in parts[2::2]), strict=True))
 
 

@@ -22,7 +22,7 @@ Every session starts the same way, the first one included:
 - When that blocks a whole milestone, label the issue `parked` and title it `M<n>: <what is needed>`. The session may end only when every milestone is finished or parked.
 - A refused command stays refused. Read the reason and take the way it names. Never reword it, wrap it or hide it in a script.
 - Delete tracked files with `git rm`. Put scratch files in `/tmp/pager-duel/` and delete them one full path at a time. Move any other unwanted file there.
-- Stop every server and cluster you started when you are done with it.
+- Stop every server and cluster you started when you are done with it. Start anything long in the background as `timeout <seconds> <command>`: you can end a turn to wait for that, but not for a server.
 
 ## One task, one pull request
 
@@ -32,7 +32,7 @@ Every session starts the same way, the first one included:
 4. Run the review loop and commit its record.
 5. `git push -u origin HEAD`, then `gh pr create --title "<type(scope): what changed>" --body-file <file>`. The title and description become the commit on `main`: say what changed and why, and end with `Assisted-by: Qwen4-35B-A3B`.
 6. `gh pr merge --auto --squash`, then `gh pr checks --watch --fail-fast`. "No checks reported" means they have not started: look again in 20 seconds.
-7. If a check fails, read its log with `gh run view --log-failed`, fix the cause and push once. Start the next task only after the merge.
+7. If a check fails, read its log with `gh run view --log-failed`, fix the cause and push once. After changing only the title or description, there is nothing to push: run `gh run rerun <id> --failed`. Start the next task only after the merge.
 
 Keep a pull request under 400 changed lines where you can. CI refuses more than 800.
 
@@ -50,7 +50,7 @@ Copy in what the subagents reported. Never write a review yourself.
 ## Gates
 
 - `gates/protected.txt` lists the files only the owner changes. If one of them is wrong, open an issue and leave it alone.
-- Add a gate by adding a Python file to `gates/checks/` that exits 1 with a clear message. It runs in CI by itself. Once merged it is protected too.
+- Add a gate by adding a Python file to `gates/checks/` that exits 1 with a clear message. It runs in CI by itself, and its tests go in `tests/checks/`. Once merged it is protected too. `gates/checks/strict_types.py` is an example.
 - Finish a milestone by adding `docs/milestones/<n>.md`: what can now be shown, a line `Recording: recordings/<file>` and a line `Verdict: <what the referee decided>`, from a real match with a real model. Milestone 1 also needs the scripted match in `tests/cluster/`.
 
 ## Commands
@@ -71,6 +71,8 @@ The website lives in `site/`, with the pnpm scripts `lint`, `typecheck`, `test` 
 - The local model is `qwen4-35b` at `http://127.0.0.1:9932`, in OpenAI style (`/v1/chat/completions`) and Anthropic style (`/v1/messages`). It is also the model you run on, and it takes four requests at once. Never stop or restart it.
 - Keys for the hosted model are in `~/.config/pager-duel/keys`, one per line, used in that order. Only the program reads that file. Keys never appear in output, logs, recordings or commits.
 - Tests and CI never call a hosted model. A hosted run needs a flag that turns it on and a cap in dollars.
+- Your session sets `ANTHROPIC_BASE_URL` to the local server, and Anthropic's libraries read it. Left alone, a hosted match would be played by the local model and recorded as Claude. So the hosted client always passes `base_url="https://api.anthropic.com"` itself, a test proves it while that variable is set, and every recording holds the model name the server answered with.
+- Recordings go in a folder named `recordings/`, as `.json` or `.jsonl`: those do not count toward a pull request's size.
 - Clusters are made with kind and named `pager-duel` or `pager-duel-<something>`. Their settings live in `.cluster/kubeconfig`, and every `kubectl`, `helm` and `kind` command names that file.
 
 ## Code and writing

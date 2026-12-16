@@ -36,7 +36,7 @@ jobs:
           touched() { [ "$EVENT" = push ] || ! git diff --quiet HEAD^1 HEAD -- "$@"; }
           site=false; cluster=false
           if [ -f site/package.json ] && touched site .github/workflows/ci.yml; then site=true; fi
-          if [ -d tests/cluster ] && touched src tests/cluster pyproject.toml uv.lock .github/workflows/ci.yml; then cluster=true; fi
+          if [ -d tests/cluster ] && touched . ':!docs' ':!site' ':!**/recordings' ':!*.md' ':!.claude' ':!gates' ':!tests/gates' ':!tests/checks'; then cluster=true; fi
           printf 'site=%s\ncluster=%s\n' "$site" "$cluster" | tee -a "$GITHUB_OUTPUT"
 
   checks:
@@ -78,6 +78,10 @@ jobs:
       - name: Tests
         if: ${{ !cancelled() }}
         run: uv run pytest --ignore=tests/cluster --durations=10 --durations-min=1
+      # By name, so a change to pytest's settings cannot drop them.
+      - name: Tests of the gates
+        if: ${{ !cancelled() }}
+        run: uv run pytest -q tests/gates
       - name: Added gates
         if: ${{ !cancelled() }}
         run: uv run python gates/run.py

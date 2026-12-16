@@ -24,4 +24,4 @@ They replace every step in a skill that asks, offers a choice or waits for appro
 - CI budget: 10 min per PR run; timeouts 10 min
 - Full suite, once per head: in CI. Local dev: `uv run pytest <test file>`
 - Not committed: `dist/`, `site/dist/`
-- Decided 2026-12-15; GitHub settings: pending
+- Decided 2026-12-15; GitHub settings: applied
