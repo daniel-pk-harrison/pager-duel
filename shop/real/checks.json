@@ -1,0 +1,84 @@
+[
+  {
+    "name": "home",
+    "method": "GET",
+    "path": "/",
+    "body": null,
+    "expect": {"status": 200, "contains": "Otel Demo", "json_path": null}
+  },
+  {
+    "name": "catalog-api",
+    "method": "GET",
+    "path": "/api/products?currencyCode=USD",
+    "body": null,
+    "expect": {"status": 200, "contains": "Solar System Color Imager", "json_path": "0.name"}
+  },
+  {
+    "name": "product-detail",
+    "method": "GET",
+    "path": "/api/products/0PUK6V6EV0?currencyCode=USD",
+    "body": null,
+    "expect": {"status": 200, "contains": "Solar System Color Imager", "json_path": "name"}
+  },
+  {
+    "name": "product-detail-second",
+    "method": "GET",
+    "path": "/api/products/1YMWWN1N4O?currencyCode=USD",
+    "body": null,
+    "expect": {"status": 200, "contains": "Eclipsmart Travel Refractor Telescope", "json_path": "name"}
+  },
+  {
+    "name": "add-to-cart",
+    "method": "POST",
+    "path": "/api/cart",
+    "body": {"userId": "pager-duel-check", "item": {"productId": "0PUK6V6EV0", "quantity": 1}},
+    "expect": {"status": 200, "contains": "0PUK6V6EV0", "json_path": "items.0.productId"}
+  },
+  {
+    "name": "view-cart",
+    "method": "GET",
+    "path": "/api/cart?sessionId=pager-duel-check&currencyCode=USD",
+    "body": null,
+    "expect": {"status": 200, "contains": "0PUK6V6EV0", "json_path": "items.0.productId"}
+  },
+  {
+    "name": "cart-persistence",
+    "method": "GET",
+    "path": "/api/cart?sessionId=pager-duel-check&currencyCode=USD",
+    "body": null,
+    "expect": {"status": 200, "contains": "Solar System Color Imager", "json_path": "items.0.product.name"}
+  },
+  {
+    "name": "checkout",
+    "method": "POST",
+    "path": "/api/checkout",
+    "body": {
+      "userId": "pager-duel-check",
+      "userCurrency": "USD",
+      "email": "customer@example.com",
+      "address": {"streetAddress": "1 Demo Way", "city": "Springfield", "state": "IL", "country": "US", "zipCode": "12345"},
+      "creditCard": {"creditCardNumber": "4111111111111111", "creditCardCvv": 123, "creditCardExpirationYear": 2030, "creditCardExpirationMonth": 12}
+    },
+    "expect": {"status": 200, "contains": "orderId", "json_path": "orderId"}
+  },
+  {
+    "name": "checkout-again",
+    "method": "POST",
+    "path": "/api/checkout",
+    "body": {
+      "userId": "pager-duel-check",
+      "userCurrency": "USD",
+      "email": "customer@example.com",
+      "address": {"streetAddress": "1 Demo Way", "city": "Springfield", "state": "IL", "country": "US", "zipCode": "12345"},
+      "creditCard": {"creditCardNumber": "4111111111111111", "creditCardCvv": 123, "creditCardExpirationYear": 2030, "creditCardExpirationMonth": 12}
+    },
+    "expect": {"status": 500, "contains": "Failed to place order.", "json_path": null}
+  },
+  {
+    "name": "health",
+    "method": "GET",
+    "path": "/api/currency",
+    "body": null,
+    "expect": {"status": 200, "contains": "USD", "json_path": null}
+  }
+]
