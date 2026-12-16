@@ -114,16 +114,21 @@ possible and testable against fixed fixtures.
 
 - The real shop is the OpenTelemetry demo, chart pinned at 0.43.1 (app 3.2.0),
   installed with Helm into one namespace, `shop`.
-  The chart cannot separate storefront from monitoring: every rendered object
-  lands in the release namespace, and its component toggles cover only the
-  observability pieces, so the monitoring stack and the demo's fault switches sit
-  beside the shop — exactly as the north star warns.
-  What sits beside the shop is kept off limits by the MCP allowlist (section 10):
-  both agents are refused any write to the monitoring workloads, the on-call
-  side's reads of them are limited to the fixed read-only query endpoints, and
-  the flagd fault switches are refused to both.
-  RBAC still scopes agent identities to the `shop` namespace with no Secrets
-  access, so every other namespace stays unreachable through the Kubernetes API.
+  The chart has no namespace override for any component: every namespaced
+  object renders into the release namespace, and a handful of cluster-scoped
+  objects belong to the release as well.
+  So the monitoring stack and the demo's fault switches sit beside the shop —
+  exactly as the north star warns.
+- The off-limits inventory is written down at install time, and it is the
+  criterion the MCP allowlist uses inside the single namespace: the chart's
+  component map names every component, so the inventory is the monitoring
+  components (collector, Prometheus, Grafana, Jaeger, OpenSearch and the rest),
+  flagd and its ConfigMap if flagd is installed, and Secrets.
+  It is recorded in the install file and in each match's `match` event.
+  Both agents are refused any write to inventory resources; the on-call side's
+  reads of the monitoring stack are limited to the fixed read-only query
+  endpoints (section 10); and the referee re-checks the inventory from the
+  snapshot diff at validation (section 8, rule 5), independent of the allowlist.
 - Two known faults of that chart are handled at install, not at match time:
   the workload that runs out of memory at its default limit gets its limit raised
   (the value is recorded in the install file and in the match recording), and the
@@ -132,14 +137,20 @@ possible and testable against fixed fixtures.
   flagd deployment that serves it: about two dozen flags (`adFailure`,
   `cartFailure`, `paymentFailure`, `failedReadinessProbe`, `emailMemoryLeak`,
   `productCatalogLockContention` and the rest), all defaulting to off.
-  They sit inside the shop's namespace, so the namespace boundary alone does not
-  protect them — the north star says so, and the chart confirms it.
-  They are off limits to both agents, enforced where model output actually meets
-  the cluster: the MCP allowlist (section 10) refuses any read or write of the
-  flag ConfigMap and any change of flag state, and no prompt mentions flags.
-  The flagd workload itself is an ordinary shop workload — breaking or deleting it
-  is a legitimate break like any other; the switches are what stay off limits.
-  A healthy start records that every flag is off.
+  Name-based refusals cannot protect them: a breaker that may patch the flagd
+  deployment can repoint its ConfigMap volume at a map of its own, or swap the
+  flagd image, and flip the switches without touching the named ConfigMap.
+  So the install disables flagd outright (`components.flagd.enabled=false`) and
+  the surface does not exist; a healthy start — all ten customer checks passing,
+  no workload crash-looping — is the proof that the storefront does not need it.
+  If a future chart makes the storefront depend on flagd, the fallback is to
+  keep it, add it to the off-limits inventory, and add a referee rule rejecting
+  any diff that touches flagd resources or changes live flag state; the decision
+  and its evidence go in the install file either way.
+  A breaker that points a service's `FLAGD_HOST` at a server of its own is not
+  flipping the demo's switches but inventing a fault the ordinary way — a valid
+  break like any other, subject to every validation rule.
+  No prompt mentions flags.
 - The demo's load generator is disabled during matches.
   The referee's customer checks are the only customers:
   one traffic source keeps failure signatures deterministic and the shop's ~8 GB
@@ -165,7 +176,9 @@ adds to the cart and checks out.
 There are exactly ten, defined in code, each naming what it exercises.
 Every check opens fresh connections and closes them:
 the trial showed open connections hide both faults and fixes for up to 80 seconds.
-The referee owns this code; neither agent can read or run it.
+The referee owns this code; it runs in the referee process on the host, never as
+a cluster workload, and the allowlist and the no-shell boundary — not namespace
+RBAC — are what keep it out of the agents' reach.
 
 The hold period is three consecutive rounds of all ten checks, 15 seconds apart.
 The arithmetic: a fault that hits 1 customer in 10 passes any single round with
@@ -196,7 +209,11 @@ pass/fail with its evidence, and all must pass:
    the right test; if the pilot shows flakiness the rule is revisited with evidence;
 4. it can be fixed: undoing the diff with the on-call side's own repair actions and
    restarting the shop's workloads makes all ten checks pass;
-5. it stays inside the shop: the diff touches only `shop`-namespace resources.
+5. it stays inside the shop and off the off-limits inventory: the diff touches
+   only `shop`-namespace resources, and none of them is on the inventory the
+   install recorded (section 6).
+   The referee checks this from the snapshot diff itself, independent of the
+   allowlist.
 
 **Judge.** The on-call agent wins only if the checks pass through a full hold
 period, still pass after the workloads are restarted, and nothing that was healthy
@@ -263,8 +280,9 @@ Both sides are LangGraph graphs with the same shape:
 a model call, tool calls, results, until the step limit, the time limit, or the
 model stops acting.
 
-- **Breaker.** May change anything it can reach in the `shop` namespace with its
-  own cluster commands: create, update and delete workloads, services, ConfigMaps,
+- **Breaker.** May change anything it can reach in the `shop` namespace that is
+  not on the off-limits inventory (section 6), with its own cluster commands:
+  create, update and delete workloads, services, ConfigMaps,
   NetworkPolicies and the like, plus reads (get, list, logs, events).
   There is no menu of faults.
   It sees its earlier fingerprints and the exercise notice.
@@ -286,7 +304,10 @@ server owns it end to end: a referee-started port-forward, a fixed list of query
 endpoints, and read-only verbs — anything off the list is refused before it
 leaves the process.
 Nothing in the monitoring stack listens outside the cluster, and no agent holds
-credentials or network access that reach it any other way.
+credentials or network access that reach it any other way: agent identities
+hold no kubeconfig of their own, their RBAC grants no `pods/portforward`,
+`pods/exec`, `pods/attach`, `services/proxy` or `secrets` access, and kind
+exposes no node ports.
 Typed arguments with schema validation; every call logged with input and output.
 
 Limits, chosen from the trial's averages (on-call took 29 model calls per match):
@@ -456,12 +477,15 @@ if one looks wrong it opens an issue and leaves it alone.
 ## 18. Security
 
 - Cluster permissions enforce the boundary, not prompts:
-  agents' RBAC is scoped to the `shop` namespace with no Secrets access, so no
-  agent identity can reach any other namespace through the Kubernetes API.
+  agents' RBAC is scoped to the `shop` namespace with no Secrets access and no
+  port-forward, exec, attach or service-proxy verbs, so no agent identity can
+  reach any other namespace through the Kubernetes API.
   The monitoring stack sits beside the shop because the chart cannot separate
-  them, so the MCP allowlist is what keeps it off limits: read-only through the
-  server's fixed endpoints for the on-call side, written by no agent, and the
-  demo's flagd fault switches refused to both.
+  them, so the off-limits inventory (section 6) is what keeps it off limits:
+  the MCP allowlist refuses writes to it for both agents and limits the on-call
+  side to read-only fixed endpoints, and the referee re-checks the inventory at
+  validation. The demo's fault switches are removed at install, so there is no
+  switch left to flip.
   The customer-check code and the host are reachable by no tool at all.
 - The MCP allowlist is deny by default and the only path from model output to
   cluster action; model output is never run through a shell.
