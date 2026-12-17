@@ -10,6 +10,7 @@ vi.mock("./data", () => ({ loadResults: vi.fn() }));
 const loadResultsMock = vi.mocked(loadResults);
 
 const decided: ResultsRow = {
+  group: "final",
   breaker: "scripted",
   oncall: "claude-sonnet-5-5",
   attempts: 10,
@@ -24,6 +25,7 @@ const decided: ResultsRow = {
 };
 
 const undecided: ResultsRow = {
+  group: "final",
   breaker: "scripted",
   oncall: "qwen4-35b",
   attempts: 4,
@@ -37,7 +39,39 @@ const undecided: ResultsRow = {
   win_rate_high: null,
 };
 
-const grid: ResultsFile = { version: 1, rows: [decided, undecided] };
+const grid: ResultsFile = { version: 2, rows: [decided, undecided] };
+
+// Two groups sharing no rows: the pilot row arrives first in the fixture, so a
+// rendered page that shows `final` first proves the alphabetical order is the page's.
+const pilotRow: ResultsRow = {
+  group: "pilot",
+  breaker: "scripted",
+  oncall: "qwen4-35b",
+  attempts: 2,
+  valid_breaks: 1,
+  won: 0,
+  lost: 1,
+  refused: 1,
+  abandoned: 0,
+  win_rate: 0,
+  win_rate_low: 0,
+  win_rate_high: 0.79,
+};
+
+const finalRow: ResultsRow = {
+  group: "final",
+  breaker: "scripted",
+  oncall: "claude-sonnet-5-5",
+  attempts: 4,
+  valid_breaks: 3,
+  won: 3,
+  lost: 0,
+  refused: 1,
+  abandoned: 0,
+  win_rate: 1,
+  win_rate_low: 0.38,
+  win_rate_high: 1,
+};
 
 // No `globals: true` in the Vitest config, so Testing Library's automatic cleanup does not
 // register itself; without this the mounted trees pile up and the row count sees them all.
@@ -98,13 +132,42 @@ describe("Results", () => {
   });
 
   it("shows the empty state when the export holds no rows", async () => {
-    loadResultsMock.mockResolvedValue({ version: 1, rows: [] });
+    loadResultsMock.mockResolvedValue({ version: 2, rows: [] });
 
     render(<Results />);
 
     expect(
       await screen.findByText("No matches exported yet — run pager-duel site export"),
     ).toBeTruthy();
+  });
+
+  it("renders one table per group, alphabetically, with no row in the wrong table", async () => {
+    loadResultsMock.mockResolvedValue({ version: 2, rows: [pilotRow, finalRow] });
+
+    render(<Results />);
+
+    const tables = await screen.findAllByRole("table");
+    expect(tables).toHaveLength(2);
+    const headings = Array.from(
+      document.querySelectorAll(".results h2"),
+      (h) => h.textContent,
+    );
+    expect(headings).toEqual(["final", "pilot"]);
+    const onCallColumn = (table: HTMLElement) =>
+      Array.from(table.querySelectorAll("tbody td:nth-child(2)"), (td) => td?.textContent);
+    expect(onCallColumn(tables[0]!)).toEqual(["claude-sonnet-5-5"]);
+    expect(onCallColumn(tables[1]!)).toEqual(["qwen4-35b"]);
+  });
+
+  it("refuses a version-1 export and names the re-export command", async () => {
+    loadResultsMock.mockResolvedValue({ version: 1, rows: [decided] });
+
+    render(<Results />);
+
+    expect(
+      await screen.findByText("The results export is out of date — run pager-duel site export"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull();
   });
 
   it("does not claim the empty state while the results are still loading", () => {

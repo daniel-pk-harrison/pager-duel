@@ -70,6 +70,18 @@ main {
   text-decoration: underline;
 }
 
+.results h2 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: 0.95rem;
+  color: #8b949e;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.results section:first-child h2 {
+  margin-top: 0;
+}
+
 .results-table {
   width: 100%;
   border-collapse: collapse;

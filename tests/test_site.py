@@ -75,6 +75,36 @@ def test_results_rows_carry_counts_and_wilson_bounds(tmp_path: Path) -> None:
     assert row["win_rate_low"] is None or row["win_rate_low"] <= row["win_rate"] <= row["win_rate_high"]
 
 
+def test_the_results_export_is_version_two_with_a_group_on_every_row(tmp_path: Path) -> None:
+    site.export(Path("recordings"), tmp_path / "data")
+    payload = json.loads((tmp_path / "data" / "results.json").read_text())
+    assert payload["version"] == 2
+    rows = payload["rows"]
+    assert rows, "the committed recordings always produce rows"
+    for row in rows:
+        assert row["group"] in {"m1", "m2", "m3"}
+
+
+def test_the_same_model_pair_in_two_groups_stays_two_rows(tmp_path: Path) -> None:
+    # pilot and final play the same pair: version 2 keeps them as separate rows,
+    # one per group, so their counts are never added together.
+    rec = tmp_path / "rec"
+    _recording(rec / "pilot" / "pilot-1.jsonl", "2026-01-01T00:00:00Z", "m1", "m2", won=True)
+    _recording(rec / "final" / "final-1.jsonl", "2026-01-02T00:00:00Z", "m1", "m2", refused=True)
+    site.export(rec, tmp_path / "data")
+    payload = json.loads((tmp_path / "data" / "results.json").read_text())
+    assert payload["version"] == 2
+    rows = payload["rows"]
+    assert [(row["group"], row["breaker"], row["oncall"]) for row in rows] == [
+        ("final", "m1", "m2"),
+        ("pilot", "m1", "m2"),
+    ]
+    assert rows[0]["won"] == 0
+    assert rows[0]["refused"] == 1
+    assert rows[1]["won"] == 1
+    assert rows[1]["refused"] == 0
+
+
 def test_a_match_file_round_trips_its_events(tmp_path: Path) -> None:
     site.export(Path("recordings"), tmp_path / "data")
     match_file = json.loads((tmp_path / "data" / "matches" / "20261217T112039Z-real-proxy-wrong-port.json").read_text())
