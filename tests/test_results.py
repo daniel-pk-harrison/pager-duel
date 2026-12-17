@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from pager_duel import results
+from pager_duel.recording import read_events
 
 WON = "recordings/m3/20261217T112039Z-real-proxy-wrong-port.jsonl"
 REFUSED = "recordings/m3/20261217T123730Z-free.jsonl"
@@ -51,6 +52,93 @@ def test_a_recording_with_no_match_event_raises_naming_its_path() -> None:
     """The probe recording has no match event: it is not a match, and the error names the file."""
     with pytest.raises(ValueError, match="probe-qwen4-breaker"):
         results.summarize_recording(Path("recordings/probe-qwen4-breaker.jsonl"))
+
+
+def _write_recording(
+    path: Path,
+    *,
+    requested_breaker: str,
+    requested_oncall: str,
+    breaker_steps: list[str],
+    oncall_steps: list[str] | None = None,
+) -> None:
+    """One synthetic match recording: the match event and steps events whose steps name the given models."""
+    events: list[dict[str, Any]] = [
+        {"type": "schema", "version": 1, "writer_version": "0.1.0"},
+        {
+            "type": "match",
+            "ts": "2026-01-01T00:00:00Z",
+            "break": "x",
+            "requested_breaker_model": requested_breaker,
+            "requested_oncall_model": requested_oncall,
+            "namespace": "shop",
+            "checks": "checks.json",
+            "inventory": [],
+            "limits": {},
+        },
+        {
+            "type": "steps",
+            "ts": "2026-01-01T00:01:00Z",
+            "side": "breaker",
+            "steps": [{"index": index, "model": model} for index, model in enumerate(breaker_steps)],
+        },
+    ]
+    if oncall_steps is not None:
+        events.append(
+            {
+                "type": "steps",
+                "ts": "2026-01-01T00:02:00Z",
+                "side": "oncall",
+                "steps": [{"index": index, "model": model} for index, model in enumerate(oncall_steps)],
+            }
+        )
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+
+def test_a_recording_whose_steps_name_another_model_is_refused(tmp_path: Path) -> None:
+    """Issue #87: a match played by a different model than the one requested must not be counted
+    under the requested name; the ValueError names the recording, the side and both names."""
+    path = tmp_path / "20260101T000000Z-mismatch.jsonl"
+    _write_recording(path, requested_breaker="scripted", requested_oncall="qwen4-35b", breaker_steps=["qwen4-35b"])
+    with pytest.raises(ValueError, match="refused") as raised:
+        results.summarize_recording(path)
+    message = str(raised.value)
+    assert str(path) in message, "the error names the recording"
+    assert "breaker" in message, "the error names the side"
+    assert "scripted" in message, "the error names the requested model"
+    assert "qwen4-35b" in message, "the error names the model that answered"
+
+
+def test_the_scripted_side_answering_scripted_passes_the_check(tmp_path: Path) -> None:
+    path = tmp_path / "20260101T000000Z-scripted.jsonl"
+    _write_recording(
+        path,
+        requested_breaker="scripted",
+        requested_oncall="claude-sonnet-5-5",
+        breaker_steps=["scripted"],
+        oncall_steps=["claude-sonnet-5-5"],
+    )
+    summary = results.summarize_recording(path)
+    assert summary.breaker_model == "scripted"
+    assert summary.oncall_model == "claude-sonnet-5-5"
+
+
+def test_every_committed_recording_answers_the_model_it_requested() -> None:
+    """The identity check over all twelve committed recordings: the eleven matches all answer
+    with the model their match event requested — the scripted sides answer `scripted` — and the
+    probe has no match event and is refused as it always was."""
+    paths = sorted(Path("recordings").rglob("*.jsonl"))
+    assert len(paths) == 12
+    summarized = 0
+    for path in paths:
+        if not any(event.get("type") == "match" for event in read_events(path)):
+            # the probe: not a match, refused the way it always was
+            with pytest.raises(ValueError, match="no match event"):
+                results.summarize_recording(path)
+            continue
+        results.summarize_recording(path)
+        summarized += 1
+    assert summarized == 11
 
 
 def test_the_wilson_interval_stays_inside_zero_and_one() -> None:
