@@ -11,6 +11,7 @@ site/dist/
 
 # Local state: cluster settings, the builder's notes, secrets
 .cluster/
+.runs/
 .superpowers/
 .claude/settings.local.json
 .env*
