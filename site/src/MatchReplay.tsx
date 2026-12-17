@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { loadMatch } from "./data";
-import { matchInfo, outcomeOf, stepsForSide, verdictOf } from "./timeline";
+import { healthSummary } from "./selectors";
+import { inventoryOf, markersOf, matchInfo, outcomeOf, timedStepsForSide, verdictOf } from "./timeline";
+import { ServiceMap } from "./ServiceMap";
+import { Timeline } from "./Timeline";
 import type { MatchFile, Outcome, Step } from "./types";
 
 /** One model call as a collapsible entry. The cache counts appear only in the hosted
- * models' recordings; everywhere else they read as an em dash. */
-function StepEntry({ step }: { step: Step }) {
+ * models' recordings; everywhere else they read as an em dash. While the timeline is
+ * scrubbed, a step whose batch arrived at or before the scrubbed marker's ts is marked
+ * `selected`; with no scrub, no step is. */
+function StepEntry({ step, selected }: { step: Step; selected: boolean }) {
   return (
-    <details className="step">
+    <details className={selected ? "step selected" : "step"}>
       <summary>
         {`#${step.index} ${step.model} · ${step.latency_s}s · ${step.tokens.input} in / ${step.tokens.output} out`}
         {` · cache ${step.tokens.cache_read ?? "—"} / ${step.tokens.cache_creation ?? "—"} · ${step.tools.length} tools`}
@@ -50,10 +55,13 @@ export function MatchReplay() {
   // Same three states as MatchList: undefined is the fetch in flight, null is answered and
   // the file is missing, and a MatchFile is the replay itself.
   const [match, setMatch] = useState<MatchFile | null | undefined>(undefined);
+  // The timeline scrubber's marker index; null shows the final state.
+  const [scrub, setScrub] = useState<number | null>(null);
 
   useEffect(() => {
     let current = true;
     setMatch(undefined);
+    setScrub(null);
     loadMatch(id ?? "").then((loaded) => {
       if (current) setMatch(loaded);
     });
@@ -78,6 +86,12 @@ export function MatchReplay() {
   const events = match.events;
   const info = matchInfo(events);
   const verdict = verdictOf(events);
+  const markers = markersOf(events);
+  // While scrubbed, everything in the center column and the step highlight reads the
+  // recording at the scrubbed marker's ts; with no scrub, at the end of it.
+  const uptoTs = scrub !== null && markers[scrub] !== undefined ? markers[scrub].ts : undefined;
+  const health = healthSummary(events, uptoTs);
+  const selected = (ts: string) => uptoTs !== undefined && ts <= uptoTs;
 
   return (
     <div className="replay">
@@ -90,21 +104,29 @@ export function MatchReplay() {
       <div className="replay-grid">
         <section className="column breaker-column">
           <h2>Breaker</h2>
-          {stepsForSide(events, "breaker").map((step, position) => (
-            <StepEntry key={position} step={step} />
+          {timedStepsForSide(events, "breaker").map(({ ts, step }, position) => (
+            <StepEntry key={position} step={step} selected={selected(ts)} />
           ))}
         </section>
         <section className="column map-column">
           <h2>Service map</h2>
-          <p className="empty">The map arrives in the next change.</p>
+          {health === null ? (
+            <p className="empty">Customer health: unknown.</p>
+          ) : (
+            <p className={`health ${health.passed ? "ok" : "failing"}`}>
+              {health.passed ? "Customers healthy" : "Customers failing"}
+            </p>
+          )}
+          <ServiceMap events={events} inventory={inventoryOf(events)} uptoTs={uptoTs} />
         </section>
         <section className="column oncall-column">
           <h2>On-call</h2>
-          {stepsForSide(events, "oncall").map((step, position) => (
-            <StepEntry key={position} step={step} />
+          {timedStepsForSide(events, "oncall").map(({ ts, step }, position) => (
+            <StepEntry key={position} step={step} selected={selected(ts)} />
           ))}
         </section>
       </div>
+      <Timeline markers={markers} value={scrub} onChange={setScrub} />
     </div>
   );
 }

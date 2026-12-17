@@ -1,7 +1,14 @@
 // Pure functions over a recording's event array, in file order. The replay page reads
-// these; task 6 extends this module for the scrubbed service map.
+// these; the marker model at the bottom backs the timeline scrubber.
 
-import type { BreakEvent, MatchEvent, Outcome, RecordingEvent, Step, VerdictEvent } from "./types";
+import type {
+  BreakEvent,
+  MatchEvent,
+  Outcome,
+  RecordingEvent,
+  Step,
+  VerdictEvent,
+} from "./types";
 
 /** The match header, as `pager-duel results` summarizes it. Null means the events hold no
  * match event — the probe recording — and there is nothing to replay. */
@@ -34,6 +41,60 @@ export function verdictOf(events: RecordingEvent[]): VerdictEvent | null {
 /** One side's steps, concatenated across its `steps` events in file order, each step whole. */
 export function stepsForSide(events: RecordingEvent[], side: "breaker" | "oncall"): Step[] {
   return events.flatMap((event) => (event.type === "steps" && event.side === side ? event.steps : []));
+}
+
+/** One side's steps with the ts of the batch each arrived in, for the scrub highlight:
+ * a step is selected when its batch's ts is at or before the scrubbed marker's ts. */
+export function timedStepsForSide(
+  events: RecordingEvent[],
+  side: "breaker" | "oncall",
+): { ts: string; step: Step }[] {
+  return events.flatMap((event) =>
+    event.type === "steps" && event.side === side
+      ? event.steps.map((step) => ({ ts: event.ts, step }))
+      : [],
+  );
+}
+
+/** The names the match event's inventory lists; empty when there is no match event. */
+export function inventoryOf(events: RecordingEvent[]): string[] {
+  const match = events.find((event): event is MatchEvent => event.type === "match");
+  return match?.inventory ?? [];
+}
+
+/** One position on the timeline: an event the scrubber can stop on. `kind` classes the
+ * marker for styling and tests; `label` is what the timeline reads out. */
+export type Marker = {
+  ts: string;
+  kind: "break" | "steps" | "checks" | "verdict";
+  label: string;
+};
+
+/** Every break, each steps batch, each checks round (with its phase) and the verdict,
+ * in file order — which is ts order in every recording this repo writes. The schema,
+ * match and health events are not positions: the scrubber moves the shop's state, and
+ * health follows the checks round rather than leading a stop of its own. */
+export function markersOf(events: RecordingEvent[]): Marker[] {
+  const markers: Marker[] = [];
+  for (const event of events) {
+    switch (event.type) {
+      case "break":
+        markers.push({ ts: event.ts, kind: "break", label: "break" });
+        break;
+      case "steps":
+        markers.push({ ts: event.ts, kind: "steps", label: `${event.side} steps` });
+        break;
+      case "checks":
+        markers.push({ ts: event.ts, kind: "checks", label: `${event.phase} r${event.round}` });
+        break;
+      case "verdict":
+        markers.push({ ts: event.ts, kind: "verdict", label: "verdict" });
+        break;
+      default:
+        break;
+    }
+  }
+  return markers;
 }
 
 /** The same classification `pager-duel`'s results module writes into the export, mirrored here
