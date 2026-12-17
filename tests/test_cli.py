@@ -332,6 +332,28 @@ def test_a_cap_that_is_not_positive_is_refused_before_the_cluster(monkeypatch: p
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "cap_args",
+    [["--cap", "inf"], ["--cap", "nan"], ["--cap=-inf"]],
+    ids=["inf", "nan", "equals-inf"],
+)
+def test_a_non_finite_cap_is_refused_before_the_cluster(monkeypatch: pytest.MonkeyPatch, cap_args: list[str]) -> None:
+    """An infinite cap would make the margin check never fire and a NaN stalls every comparison:
+    all are refused like the zero and negative ones, before the ledger even exists.
+    (`--cap -inf` written apart never reaches the gate — argparse errors with "expected one
+    argument" — so the `=` form is what covers a negative infinite cap.)"""
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+
+    def _no_ledger(cap_usd: float) -> BudgetLedger:
+        raise AssertionError(f"the {cap_args[-1]} cap should be refused before the ledger is opened")
+
+    monkeypatch.setattr(cli, "_budget_ledger", _no_ledger)
+    with pytest.raises(SystemExit, match="--cap"):
+        cli.main(["match", "--on-call", "claude-sonnet-5-5", "--hosted", *cap_args])
+    assert calls == []
+
+
 def test_gpt_oss_needs_the_model_url_before_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))

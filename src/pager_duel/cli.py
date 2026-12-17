@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import math
 import socket
 import subprocess
 import sys
@@ -423,6 +424,8 @@ def _model_gates(args: argparse.Namespace, free: bool) -> tuple[str, ModelSpec, 
         raise SystemExit(f"{names} is a hosted model: a hosted side needs the --hosted flag and a --cap in USD")
     if args.cap is None:
         raise SystemExit("a hosted side needs the --hosted flag and a --cap in USD")
+    if not math.isfinite(args.cap):
+        raise SystemExit(f"--cap must be a finite number of USD, not {args.cap}")
     if args.cap <= 0:
         raise SystemExit(f"--cap must be a positive number of USD, not {args.cap}")
     reservation = sum(RESERVATION_USD[spec.name] for spec in hosted_sides)
