@@ -12,13 +12,16 @@ import httpx
 import pytest
 
 from pager_duel.models import (
+    KNOWN_MODELS,
     HostedAnthropicAdapter,
     HostedKeyError,
     LocalOpenAIAdapter,
     ModelAdapter,
     ModelCallError,
+    ModelSpec,
     ToolSpec,
     Usage,
+    resolve_model,
 )
 
 MODEL = "qwen4-35b"
@@ -474,3 +477,19 @@ def test_the_stop_reason_and_answered_model_ride_the_result() -> None:
 def test_an_unpriced_model_is_refused_at_construction() -> None:
     with pytest.raises(ModelCallError, match="no hosted price"):
         HostedAnthropicAdapter(HOSTED_KEY, "claude-nobody-heard-of-it")
+
+
+def test_resolve_model_knows_every_model_name() -> None:
+    assert resolve_model("qwen4-35b") == ModelSpec(name="qwen4-35b", hosted=False)
+    assert resolve_model("gpt-oss-120b") == ModelSpec(name="gpt-oss-120b", hosted=False)
+    assert resolve_model("claude-opus-5-5") == ModelSpec(name="claude-opus-5-5", hosted=True)
+    assert resolve_model("claude-sonnet-5-5") == ModelSpec(name="claude-sonnet-5-5", hosted=True)
+    assert KNOWN_MODELS == ("qwen4-35b", "gpt-oss-120b", "claude-opus-5-5", "claude-sonnet-5-5")
+
+
+def test_an_unknown_model_name_lists_the_known_ones() -> None:
+    with pytest.raises(ValueError, match="not a known model") as raised:
+        resolve_model("claude-nobody-heard-of-it")
+    message = str(raised.value)
+    for name in KNOWN_MODELS:
+        assert name in message

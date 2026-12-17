@@ -1,10 +1,11 @@
-"""The model adapter: the one place a provider's shapes exist.
+"""The model adapter and the model registry: the one place a provider's shapes exist.
 
 `ModelAdapter` is the boundary every agent talks to; `LocalOpenAIAdapter` speaks
 OpenAI-style `/v1/chat/completions` over plain HTTP, the dialect the local model
 servers use, and `HostedAnthropicAdapter` speaks the Anthropic Messages API
 against `https://api.anthropic.com` itself. No provider SDK type crosses this
 module: callers see `StepResult`, `ToolCall` and `Usage` and nothing else.
+`resolve_model` is the registry the match command reads model names from.
 
 Every call: a 300 s timeout by default, backoff retry on 429, 5xx, timeouts and
 connection errors honoring `Retry-After` (max 3 retries), 4xx never retried.
@@ -62,6 +63,33 @@ HOSTED_PRICES: Mapping[str, ModelPrice] = {
     ),
 }
 """The registry's hosted models, priced per million tokens; a cache write costs 1.25x the input rate."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpec:
+    """One model the match command knows how to play: its registry name and where it runs."""
+
+    name: str
+    hosted: bool
+
+
+KNOWN_MODELS: tuple[str, ...] = ("qwen4-35b", "gpt-oss-120b", "claude-opus-5-5", "claude-sonnet-5-5")
+"""Every model name `--on-call` and `--breaker-model` accept."""
+
+_MODEL_REGISTRY: Mapping[str, ModelSpec] = {
+    "qwen4-35b": ModelSpec(name="qwen4-35b", hosted=False),
+    "gpt-oss-120b": ModelSpec(name="gpt-oss-120b", hosted=False),
+    "claude-opus-5-5": ModelSpec(name="claude-opus-5-5", hosted=True),
+    "claude-sonnet-5-5": ModelSpec(name="claude-sonnet-5-5", hosted=True),
+}
+
+
+def resolve_model(name: str) -> ModelSpec:
+    """One known model by its registry name; an unknown name is a `ValueError` listing the known ones."""
+    spec = _MODEL_REGISTRY.get(name)
+    if spec is None:
+        raise ValueError(f"{name!r} is not a known model; the known models are: {', '.join(KNOWN_MODELS)}")
+    return spec
 
 
 @dataclass(frozen=True, slots=True)

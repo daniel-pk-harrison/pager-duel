@@ -1,4 +1,4 @@
-"""The CLI surface without a cluster: parsing, defaults and the milestone-1 refusals."""
+"""The CLI surface without a cluster: parsing, defaults and the probe-breaker refusals."""
 
 import socket
 import subprocess
@@ -13,7 +13,8 @@ from mcp.server import Server
 
 from pager_duel import cli, match
 from pager_duel.checks import Check, Expect
-from pager_duel.models import ModelAdapter
+from pager_duel.ledger import BudgetLedger
+from pager_duel.models import KNOWN_MODELS, ModelAdapter
 from pager_duel.recording import append_event
 
 
@@ -36,14 +37,14 @@ def test_local_model_is_accepted() -> None:
     assert cli.require_local_model("qwen4-35b") == "qwen4-35b"
 
 
-def test_hosted_model_is_refused_with_a_milestone_three_pointer() -> None:
+def test_probe_breaker_refuses_a_hosted_model_and_points_at_match() -> None:
     for hosted in ("claude-opus-5-5", "claude-sonnet-5-5"):
-        with pytest.raises(SystemExit, match="milestone 3"):
+        with pytest.raises(SystemExit, match="plays the shared local server only"):
             cli.require_local_model(hosted)
 
 
-def test_a_model_milestone_one_does_not_know_is_refused() -> None:
-    with pytest.raises(SystemExit, match="qwen4-35b"):
+def test_probe_breaker_refuses_a_model_only_match_plays() -> None:
+    with pytest.raises(SystemExit, match="plays in `match`, not the probe"):
         cli.require_local_model("gpt-oss-120b")
 
 
@@ -304,18 +305,263 @@ def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:
     return record
 
 
-def test_match_refuses_a_hosted_model_before_touching_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_hosted_on_call_without_the_hosted_flag_is_refused_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
-    with pytest.raises(SystemExit, match="milestone 3"):
+    with pytest.raises(SystemExit, match="--hosted"):
         cli.main(["match", "--break", "standin-wrong-port", "--on-call", "claude-opus-5-5"])
     assert calls == []
+
+
+def test_a_hosted_side_without_a_cap_is_refused_before_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    with pytest.raises(SystemExit, match="--cap"):
+        cli.main(["match", "--on-call", "claude-sonnet-5-5", "--hosted"])
+    assert calls == []
+
+
+@pytest.mark.parametrize("cap", ["0", "-5"], ids=["zero", "negative"])
+def test_a_cap_that_is_not_positive_is_refused_before_the_cluster(monkeypatch: pytest.MonkeyPatch, cap: str) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    with pytest.raises(SystemExit, match="--cap"):
+        cli.main(["match", "--on-call", "claude-sonnet-5-5", "--hosted", "--cap", cap])
+    assert calls == []
+
+
+def test_gpt_oss_needs_the_model_url_before_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    with pytest.raises(SystemExit, match="--model-url"):
+        cli.main(["match", "--on-call", "gpt-oss-120b", "--keep"])
+    assert calls == []
+
+
+def test_an_unknown_model_name_lists_the_known_ones_before_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["match", "--on-call", "claude-nobody-heard-of-it", "--keep"])
+    message = str(raised.value)
+    for name in KNOWN_MODELS:
+        assert name in message
+    assert calls == []
+
+
+def test_breaker_model_with_break_names_both_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    with pytest.raises(SystemExit) as raised:
+        cli.main(
+            [
+                "match",
+                "--break",
+                "standin-wrong-port",
+                "--on-call",
+                "qwen4-35b",
+                "--breaker-model",
+                "claude-opus-5-5",
+            ]
+        )
+    message = str(raised.value)
+    assert "--breaker-model" in message
+    assert "--break" in message
+    assert calls == []
+
+
+def _tmp_budget_ledger(tmp_path: Path) -> Callable[[float], BudgetLedger]:
+    """A `_budget_ledger` replacement keeping the global spend ledger under the test's tmp_path."""
+
+    def make(cap: float) -> BudgetLedger:
+        return BudgetLedger(tmp_path / "budget.db", cap)
+
+    return make
+
+
+def test_a_reservation_the_cap_cannot_hold_exits_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    ledger.commit(399.50, model="claude-sonnet-5-5")
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    with pytest.raises(SystemExit, match="reservation"):
+        cli.main(["match", "--on-call", "claude-sonnet-5-5", "--hosted", "--cap", "400"])
+    assert calls == []
+    ledger.close()
+
+
+class _TrackingLedger(BudgetLedger):
+    """A `BudgetLedger` that records whether close() ran."""
+
+    closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+def _tracking_budget_ledger(tmp_path: Path, created: list[_TrackingLedger]) -> Callable[[float], BudgetLedger]:
+    """A `_budget_ledger` replacement whose ledgers record whether close() ran."""
+
+    def make(cap: float) -> BudgetLedger:
+        ledger = _TrackingLedger(tmp_path / "budget.db", cap)
+        created.append(ledger)
+        return ledger
+
+    return make
+
+
+def test_a_break_script_that_cannot_be_read_closes_the_ledger(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    created: list[_TrackingLedger] = []
+    monkeypatch.setattr(cli, "_budget_ledger", _tracking_budget_ledger(tmp_path, created))
+    code = cli.main(
+        [
+            "match",
+            "--break",
+            "no-such-break-script",
+            "--on-call",
+            "claude-sonnet-5-5",
+            "--hosted",
+            "--cap",
+            "400",
+            "--keep",
+        ]
+    )
+    assert code == 1
+    assert calls == [], "a match that cannot load its break never builds a cluster"
+    assert len(created) == 1
+    assert created[0].closed is True
+
+
+def test_an_invalid_cluster_name_is_refused_before_a_ledger_exists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    created: list[_TrackingLedger] = []
+    monkeypatch.setattr(cli, "_budget_ledger", _tracking_budget_ledger(tmp_path, created))
+    with pytest.raises(SystemExit, match="not this project's cluster"):
+        cli.main(
+            [
+                "match",
+                "--break",
+                "standin-wrong-port",
+                "--on-call",
+                "claude-sonnet-5-5",
+                "--hosted",
+                "--cap",
+                "400",
+                "--name",
+                "my-cluster",
+            ]
+        )
+    assert calls == []
+    assert created == [], "a refused invocation must not create the spend ledger at all"
+
+
+def test_a_hosted_on_call_reaches_the_match_with_its_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    plans: list[match.MatchPlan] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+    code = cli.main(
+        [
+            "match",
+            "--break",
+            "standin-wrong-port",
+            "--on-call",
+            "claude-sonnet-5-5",
+            "--hosted",
+            "--cap",
+            "400",
+            "--keep",
+        ]
+    )
+    assert code == 0
+    assert len(plans) == 1
+    assert plans[0].oncall_model == "claude-sonnet-5-5"
+
+
+def test_a_hosted_breaker_model_reaches_a_free_match(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    plans: list[match.MatchPlan] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+    code = cli.main(
+        ["match", "--on-call", "qwen4-35b", "--breaker-model", "claude-opus-5-5", "--hosted", "--cap", "400", "--keep"]
+    )
+    assert code == 0
+    assert len(plans) == 1
+    assert plans[0].break_name is None
+    assert plans[0].breaker_model == "claude-opus-5-5"
+
+
+def test_both_factories_wire_the_oncall_limits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Both factories build the on-call agent with the plan's step and wall-clock limits."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    recorded: list[dict[str, Any]] = []
+
+    class RecordingOncall(cli.OncallAgent):
+        """An OncallAgent that records the limits it was built with."""
+
+        def __init__(
+            self,
+            adapter: ModelAdapter,
+            tools: Server[Any],
+            *,
+            alert: str,
+            max_steps: int = 60,
+            wall_clock_s: float = 1200.0,
+            clock: Callable[[], float] = time.monotonic,
+        ) -> None:
+            recorded.append({"max_steps": max_steps, "wall_clock_s": wall_clock_s})
+            super().__init__(adapter, tools, alert=alert, max_steps=max_steps, wall_clock_s=wall_clock_s, clock=clock)
+
+    monkeypatch.setattr(cli, "OncallAgent", RecordingOncall)
+    plans: list[match.MatchPlan] = []
+    factories: list[match.AgentFactory] = []
+
+    async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        plans.append(plan)
+        factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+
+    monkeypatch.setattr(cli.match, "play_match", capture_match)
+    assert cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"]) == 0
+    assert cli.main(["match", "--on-call", "qwen4-35b", "--keep"]) == 0
+    assert len(plans) == 2
+
+    server: Server[object] = Server("test")
+    factories[0]("oncall", cli.LOCAL_MODEL, server, "the alert")
+    factories[1]("oncall", cli.LOCAL_MODEL, server, "the alert")
+    expected = [
+        {"max_steps": plans[0].oncall_max_steps, "wall_clock_s": plans[0].wall_clock_s},
+        {"max_steps": plans[1].oncall_max_steps, "wall_clock_s": plans[1].wall_clock_s},
+    ]
+    assert recorded == expected
 
 
 def test_probe_refuses_a_hosted_model_before_touching_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
-    with pytest.raises(SystemExit, match="milestone 3"):
+    with pytest.raises(SystemExit, match="plays the shared local server only"):
         cli.main(["probe-breaker", "--model", "claude-sonnet-5-5"])
     assert calls == []
 
