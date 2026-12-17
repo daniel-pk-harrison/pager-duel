@@ -1795,3 +1795,28 @@ def test_results_over_an_empty_directory_says_so_without_failing(
 ) -> None:
     assert cli.main(["results", "--recordings", str(tmp_path)]) == 0
     assert "no recordings" in capsys.readouterr().out
+
+
+# --- the site command -----------------------------------------------------------------------------
+
+
+def test_site_export_parses_its_arguments() -> None:
+    args = cli.build_parser().parse_args(["site", "export"])
+    assert args.site_command == "export"
+    assert args.recordings == Path("recordings")
+    assert args.out == Path("site/public/data")
+    args = cli.build_parser().parse_args(["site", "export", "--recordings", "elsewhere", "--out", "other"])
+    assert args.recordings == Path("elsewhere")
+    assert args.out == Path("other")
+
+
+def test_site_without_a_subcommand_exits_non_zero() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["site"])
+    assert excinfo.value.code != 0
+
+
+def test_site_export_writes_index_json_under_out(tmp_path: Path) -> None:
+    out = tmp_path / "data"
+    assert cli.main(["site", "export", "--recordings", "recordings", "--out", str(out)]) == 0
+    assert (out / "index.json").is_file()
