@@ -176,12 +176,23 @@ def test_the_wrong_model_does_no_work(root: Path) -> None:
         ({1, 2, 4}, {3, 5}, [], True),
         ({1, 2, 3, 4, 5}, set[int](), [], True),
         (set[int](), set[int](), [{"type": "subagent"}], True),
-        (set[int](), set[int](), [{"type": "shell", "command": "timeout 900 uv run pytest tests/cluster"}], True),
+        (set[int](), set[int](), [{"type": "shell", "command": "timeout 900 uv run pytest tests/cluster"}], False),
         (set[int](), set[int](), [{"type": "shell", "command": "kubectl port-forward svc/shop 8080"}], False),
     ],
 )
-def test_stopping(
+def test_stopping_without_being_asked_why(
     keep_going: ModuleType, finished: set[int], parked: set[int], jobs: list[dict[str, str]], may_stop: bool
 ) -> None:
     reason = keep_going.decide({"background_tasks": jobs}, finished, parked)
     assert (reason is None) is may_stop
+
+
+def test_the_question_says_how_to_stop(keep_going: ModuleType) -> None:
+    reason = keep_going.decide({}, set[int](), set[int]())
+    assert "owner asked you to pause" in reason
+    assert "without calling a tool" in reason
+
+
+def test_the_builder_is_asked_only_once(root: Path) -> None:
+    settings = json.loads((root / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert settings["env"]["CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"] == "1"
