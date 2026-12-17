@@ -1,4 +1,4 @@
-"""The spend ledger and the key ring: committed spend against a shared cap, and hosted-key failover."""
+"""The spend ledger and the key ring, the run's state ledger, and the plan file."""
 
 from collections.abc import Iterator
 from pathlib import Path
@@ -10,6 +10,10 @@ from pager_duel.ledger import (
     AllKeysFailed,
     BudgetLedger,
     KeyRing,
+    RunLedger,
+    RunPlan,
+    match_key,
+    parse_run_plan,
     read_keys,
 )
 
@@ -137,3 +141,223 @@ def test_key_switch_records_hold_no_key_material(tmp_path: Path, ledger: BudgetL
 
     assert b"SENTINEL-KEY" not in raw
     assert ledger.key_switches() == [1, 2]
+
+
+def test_a_fresh_run_ledger_reports_every_match_pending(tmp_path: Path) -> None:
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        assert led.status("free|qwen4-35b|qwen4-35b") == "pending"
+        assert led.recording_of("free|qwen4-35b|qwen4-35b") is None
+    finally:
+        led.close()
+
+
+def test_a_done_match_carries_its_recording(tmp_path: Path) -> None:
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        led.mark_done("free|m-one|m-two", "recordings/run/m-one.json")
+
+        assert led.status("free|m-one|m-two") == "done"
+        assert led.recording_of("free|m-one|m-two") == "recordings/run/m-one.json"
+    finally:
+        led.close()
+
+
+def test_an_interrupted_match_has_no_recording(tmp_path: Path) -> None:
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        led.mark_interrupted("free|m-one|m-two")
+
+        assert led.status("free|m-one|m-two") == "interrupted"
+        assert led.recording_of("free|m-one|m-two") is None
+    finally:
+        led.close()
+
+
+def test_the_final_mark_overwrites_the_earlier_one(tmp_path: Path) -> None:
+    """Resume semantics: a replayed interrupted match ends done, and a later stop ends interrupted."""
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        led.mark_interrupted("free|m-one|m-two")
+        led.mark_done("free|m-one|m-two", "recordings/run/m-one.json")
+        assert led.status("free|m-one|m-two") == "done"
+        assert led.recording_of("free|m-one|m-two") == "recordings/run/m-one.json"
+
+        led.mark_interrupted("free|m-one|m-two")
+        assert led.status("free|m-one|m-two") == "interrupted"
+        assert led.recording_of("free|m-one|m-two") is None
+    finally:
+        led.close()
+
+
+def test_run_ledger_marks_survive_a_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "state.db"
+    first = RunLedger(path)
+    first.mark_done("free|m-one|m-two", "recordings/run/m-one.json")
+    first.close()
+
+    second = RunLedger(path)
+    try:
+        assert second.status("free|m-one|m-two") == "done"
+        assert second.recording_of("free|m-one|m-two") == "recordings/run/m-one.json"
+    finally:
+        second.close()
+
+
+def test_match_key_is_stable_and_human_readable() -> None:
+    assert match_key("disk-full", "qwen4-35b", "claude-sonnet-5-5") == "disk-full|qwen4-35b|claude-sonnet-5-5"
+    assert match_key("disk-full", "qwen4-35b", "claude-sonnet-5-5") == match_key(
+        "disk-full", "qwen4-35b", "claude-sonnet-5-5"
+    )
+
+
+VALID_PLAN = """\
+breaks:
+  - free
+  - disk-full
+breaker_models:
+  - qwen4-35b
+  - claude-sonnet-5-5
+oncall_models:
+  - qwen4-35b
+cap_usd: 12
+shop: real
+cluster: pager-duel
+recordings_dir: recordings/pilot
+seen:
+  - recordings/old/m-one.json
+"""
+
+
+def _write_plan(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "plan.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_a_valid_plan_round_trips(tmp_path: Path) -> None:
+    plan = parse_run_plan(_write_plan(tmp_path, VALID_PLAN))
+
+    assert plan == RunPlan(
+        breaks=["free", "disk-full"],
+        breaker_models=["qwen4-35b", "claude-sonnet-5-5"],
+        oncall_models=["qwen4-35b"],
+        cap_usd=12.0,
+        shop="real",
+        cluster="pager-duel",
+        recordings_dir=Path("recordings/pilot"),
+        seen=[Path("recordings/old/m-one.json")],
+    )
+    assert isinstance(plan.cap_usd, float)
+
+
+def test_a_missing_key_errors_naming_the_key_and_the_file(tmp_path: Path) -> None:
+    without_cap = VALID_PLAN.replace("cap_usd: 12\n", "")
+    path = _write_plan(tmp_path, without_cap)
+
+    with pytest.raises(ValueError, match="cap_usd") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_an_unknown_shop_errors_naming_the_shop_and_the_file(tmp_path: Path) -> None:
+    path = _write_plan(tmp_path, VALID_PLAN.replace("shop: real", "shop: fantasy"))
+
+    with pytest.raises(ValueError, match="shop") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_an_unknown_cluster_name_errors_naming_the_cluster_and_the_file(tmp_path: Path) -> None:
+    path = _write_plan(tmp_path, VALID_PLAN.replace("cluster: pager-duel", "cluster: something-else"))
+
+    with pytest.raises(ValueError, match="cluster") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_a_derived_cluster_name_is_accepted(tmp_path: Path) -> None:
+    plan = parse_run_plan(_write_plan(tmp_path, VALID_PLAN.replace("cluster: pager-duel", "cluster: pager-duel-m3")))
+
+    assert plan.cluster == "pager-duel-m3"
+
+
+def test_a_non_string_break_entry_errors_naming_breaks(tmp_path: Path) -> None:
+    broken = VALID_PLAN.replace("  - disk-full\n", "  - 42\n")
+    path = _write_plan(tmp_path, broken)
+
+    with pytest.raises(ValueError, match="breaks") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_a_boolean_cap_is_not_a_number(tmp_path: Path) -> None:
+    path = _write_plan(tmp_path, VALID_PLAN.replace("cap_usd: 12", "cap_usd: true"))
+
+    with pytest.raises(ValueError, match="cap_usd"):
+        parse_run_plan(path)
+
+
+def test_a_non_finite_cap_is_not_a_number(tmp_path: Path) -> None:
+    for cap in (".inf", ".nan"):
+        path = _write_plan(tmp_path, VALID_PLAN.replace("cap_usd: 12", f"cap_usd: {cap}"))
+        with pytest.raises(ValueError, match="cap_usd"):
+            parse_run_plan(path)
+
+
+def test_a_plan_path_that_is_a_directory_errors_naming_the_file(tmp_path: Path) -> None:
+    directory = tmp_path / "plan.yaml"
+    directory.mkdir()
+
+    with pytest.raises(ValueError, match="plan.yaml"):
+        parse_run_plan(directory)
+
+
+def test_a_non_string_seen_entry_errors_naming_seen(tmp_path: Path) -> None:
+    broken = VALID_PLAN.replace("  - recordings/old/m-one.json", "  - 7")
+    path = _write_plan(tmp_path, broken)
+
+    with pytest.raises(ValueError, match="seen") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_a_scalar_where_a_list_belongs_errors_naming_the_key(tmp_path: Path) -> None:
+    broken = VALID_PLAN.replace("  - qwen4-35b\n  - claude-sonnet-5-5\n", "  - qwen4-35b\n")
+    broken = broken.replace("breaker_models:\n  - qwen4-35b", "breaker_models: qwen4-35b")
+    path = _write_plan(tmp_path, broken)
+
+    with pytest.raises(ValueError, match="breaker_models"):
+        parse_run_plan(path)
+
+
+def test_a_missing_plan_file_errors_naming_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "plan.yaml"
+
+    with pytest.raises(ValueError, match="does not exist") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_a_plan_that_is_not_a_mapping_errors_naming_the_file(tmp_path: Path) -> None:
+    path = _write_plan(tmp_path, "- free\n- disk-full\n")
+
+    with pytest.raises(ValueError, match="not a mapping") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
+
+
+def test_invalid_yaml_errors_naming_the_file(tmp_path: Path) -> None:
+    path = _write_plan(tmp_path, "cap_usd: [unclosed\n")
+
+    with pytest.raises(ValueError, match="not valid YAML") as excinfo:
+        parse_run_plan(path)
+
+    assert str(path) in str(excinfo.value)
