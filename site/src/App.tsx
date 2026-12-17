@@ -1,5 +1,6 @@
 import { HashRouter, Link, Route, Routes } from "react-router-dom";
 import { MatchList } from "./MatchList";
+import { MatchReplay } from "./MatchReplay";
 
 export default function App() {
   return (
@@ -14,6 +15,7 @@ export default function App() {
       <main>
         <Routes>
           <Route path="/" element={<MatchList />} />
+          <Route path="/match/:id" element={<MatchReplay />} />
         </Routes>
       </main>
     </HashRouter>

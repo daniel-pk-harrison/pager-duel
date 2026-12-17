@@ -93,3 +93,89 @@ main {
 .outcome.abandoned {
   color: #8b949e;
 }
+
+.banner {
+  margin: 0 0 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+}
+
+.banner.won {
+  color: #3fb950;
+}
+
+.banner.lost {
+  color: #f85149;
+}
+
+.banner.refused {
+  color: #d29922;
+}
+
+.banner.abandoned {
+  color: #8b949e;
+}
+
+.replay-meta {
+  margin: 0 0 1rem;
+  color: #8b949e;
+}
+
+.replay-grid {
+  display: grid;
+  grid-template-columns: 1fr minmax(220px, 1.4fr) 1fr;
+  gap: 1rem;
+  align-items: start;
+}
+
+.column {
+  background: #161b22;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+}
+
+.column h2 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+  color: #8b949e;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.breaker-column {
+  border-top: 3px solid #d29922;
+}
+
+.oncall-column {
+  border-top: 3px solid #58a6ff;
+}
+
+.step {
+  border-bottom: 1px solid #30363d;
+  padding: 0.4rem 0;
+}
+
+.step:last-child {
+  border-bottom: none;
+}
+
+.step summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.step-text {
+  margin: 0.4rem 0 0;
+  white-space: pre-wrap;
+}
+
+.missing a {
+  color: #58a6ff;
+  text-decoration: none;
+}
+
+.missing a:hover {
+  text-decoration: underline;
+}
