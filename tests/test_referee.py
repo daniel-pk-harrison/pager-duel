@@ -142,6 +142,26 @@ def test_judge_rejects_an_unknown_regression_surface() -> None:
         judge(True, True, ["made-up-surface"])
 
 
+def test_judge_accepts_per_item_surface_names() -> None:
+    # Issue #53: the measurement names the workload or component that worsened
+    # ("surface:item"), so one already-unhealthy item cannot hide a new
+    # regression on another. Bare aggregate names — what recordings made
+    # before #53 hold — still validate, so old recordings keep recomputing.
+    per_item = judge(True, True, ["monitoring-health:grafana", "workload-ready-replicas:adventure"])
+    assert not per_item.won
+    assert "monitoring-health:grafana" in per_item.why
+    assert "workload-ready-replicas:adventure" in per_item.why
+    bare = judge(True, True, ["monitoring-health"])
+    assert not bare.won
+    assert "monitoring-health" in bare.why
+
+
+def test_judge_rejects_an_item_on_an_unknown_surface() -> None:
+    # The item suffix does not launder an unknown surface name.
+    with pytest.raises(ValueError, match="made-up-surface:grafana"):
+        judge(True, True, ["made-up-surface:grafana"])
+
+
 def test_a_repeat_verdict_never_reads_the_judgment_inputs() -> None:
     # A repeat is never sent to on-call, so its recording holds no hold,
     # restart or regression measurements — only the repeat flag.

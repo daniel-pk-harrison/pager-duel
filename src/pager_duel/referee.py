@@ -38,7 +38,11 @@ from pager_duel.snapshot import Change
 
 # The surfaces a regression is measured on. The orchestration measures them
 # (the monitoring ones through Task 14's reader) and passes the worsened names
-# to judge as `regressions`.
+# to judge as `regressions`. A surface is named bare ("monitoring-health") or
+# per item ("monitoring-health:grafana", "workload-ready-replicas:adventure",
+# issue #53): the item form is what the real shop measures, so one
+# already-unhealthy item cannot hide a new regression on another; bare names
+# are what recordings made before #53 hold, and judge still accepts them.
 REGRESSION_SURFACES = ("customer-checks", "monitoring-health", "workload-ready-replicas")
 
 # The fault-switch surface: flagd stays installed because the storefront
@@ -138,14 +142,18 @@ def judge(hold: bool, restart_ok: bool, regressions: list[str]) -> Verdict:
 
     Exact restoration is not required; a different change that truly fixes the
     problem wins. `regressions` names the worsened surfaces from
-    REGRESSION_SURFACES; what was healthy before the page must not be worse now.
-    A name outside REGRESSION_SURFACES is a programming error in the
+    REGRESSION_SURFACES, bare or per item ("surface" or "surface:item" —
+    issue #53); what was healthy before the page must not be worse now. A name
+    whose surface is outside REGRESSION_SURFACES is a programming error in the
     orchestration, refused here so a typo can never flow into a recording.
     """
     for name in regressions:
-        if name not in REGRESSION_SURFACES:
+        if name.split(":", 1)[0] not in REGRESSION_SURFACES:
             expected = ", ".join(REGRESSION_SURFACES)
-            raise ValueError(f"unknown regression surface {name!r}: expected one of {expected}")
+            raise ValueError(
+                f"unknown regression surface {name!r}: expected a surface name, or a "
+                f"surface naming one workload or component, where the surface is one of {expected}"
+            )
     problems: list[str] = []
     if not hold:
         problems.append("hold failed")

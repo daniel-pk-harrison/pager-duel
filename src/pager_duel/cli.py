@@ -40,7 +40,7 @@ from pager_duel.recording import append_event, read_events
 from pager_duel.referee import shares_a_failure
 from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change, apply_diff, capture
-from pager_duel.tools import MonitoringReader, Side, make_server
+from pager_duel.tools import KubeClient, MonitoringReader, Side, make_server
 
 LOCAL_MODEL = "qwen4-35b"
 """The one model milestone 1 plays with: the local server's standard Qwen4."""
@@ -225,29 +225,33 @@ def _free_agent_factory(plan: match.MatchPlan) -> match.AgentFactory:
     return make
 
 
-def _replica_regressions(admin: kubeclient.KubernetesClient) -> list[str]:
-    """The stand-in's regression surface: worsened when any Deployment is not fully ready."""
+def replica_regressions(admin: KubeClient) -> list[str]:
+    """The replica-count regression surface: one name per Deployment that is not fully ready.
+
+    Every unready workload names itself (issue #53), so one already-unhealthy
+    deployment cannot hide another deployment's regression behind a single flag.
+    """
+    worsened: list[str] = []
     for deployment in admin.list("Deployment", NAMESPACE):
         wanted = int(deployment["spec"].get("replicas", 1))
         ready = int(deployment.get("status", {}).get("readyReplicas", 0))
         if ready != wanted:
-            return ["workload-ready-replicas"]
-    return []
+            worsened.append(f"workload-ready-replicas:{deployment['metadata']['name']}")
+    return worsened
 
 
-def _real_regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader) -> list[str]:
-    """The real shop's regression surface: the replica counts plus the monitoring stack's health."""
-    measured = _replica_regressions(admin)
-    if not all(reader.health().values()):
-        measured.append("monitoring-health")
+def real_regressions(admin: KubeClient, reader: MonitoringReader) -> list[str]:
+    """The real shop's regression surface: per-workload replica counts plus per-component monitoring health."""
+    measured = replica_regressions(admin)
+    measured.extend(f"monitoring-health:{component}" for component, healthy in reader.health().items() if not healthy)
     return measured
 
 
-def _regressions(admin: kubeclient.KubernetesClient, reader: MonitoringReader | None) -> Callable[[], list[str]]:
-    """The match's regression measurement: the replica-count stub for the stand-in, health included for the real shop."""
+def _regressions(admin: KubeClient, reader: MonitoringReader | None) -> Callable[[], list[str]]:
+    """The match's regression measurement: the replica-count surface for the stand-in, health included for the real shop."""
     if reader is None:
-        return lambda: _replica_regressions(admin)
-    return lambda: _real_regressions(admin, reader)
+        return lambda: replica_regressions(admin)
+    return lambda: real_regressions(admin, reader)
 
 
 def _real_inventory() -> frozenset[str]:

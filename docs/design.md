@@ -243,6 +243,9 @@ and every workload's healthy replica count. The regression surfaces are measured
 both ends — when the page opens and at the decision — and a surface unhealthy at
 both ends is not a regression: only what was healthy before the page and is worse
 now counts (issue #46).
+Each surface is named per workload or component — `workload-ready-replicas:adventure`,
+`monitoring-health:grafana` — so one already-unhealthy item cannot hide a new
+regression on another (issue #53).
 Exact restoration is not required; a different true fix wins.
 Diagnosis accuracy, fix time (steps and seconds) and unrelated changes are measured
 and reported but do not decide.

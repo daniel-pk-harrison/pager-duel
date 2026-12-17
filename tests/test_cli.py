@@ -410,3 +410,77 @@ def test_a_round_fails_when_its_forward_dies_behind_a_stranger_listener(monkeypa
         result = runner(f"http://127.0.0.1:{port}", (check,))
     assert result.failed == ["a"]
     assert result.passed == []
+
+
+class _DeploymentLister:
+    """The one cluster call the replica regression surface makes."""
+
+    def __init__(self, deployments: list[dict[str, Any]]) -> None:
+        self._deployments = deployments
+
+    def get(self, kind: str, namespace: str, name: str) -> dict[str, Any] | None:
+        raise AssertionError("the regression surface reads the Deployment list only")
+
+    def list(self, kind: str, namespace: str) -> list[dict[str, Any]]:
+        assert kind == "Deployment"
+        assert namespace == cli.NAMESPACE
+        return self._deployments
+
+    def apply(self, kind: str, namespace: str, resource: dict[str, Any]) -> None:
+        raise AssertionError("the regression surface writes nothing")
+
+    def patch(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> None:
+        raise AssertionError("the regression surface writes nothing")
+
+    def delete(self, kind: str, namespace: str, name: str) -> None:
+        raise AssertionError("the regression surface writes nothing")
+
+    def restore(self, kind: str, namespace: str, name: str) -> None:
+        raise AssertionError("the regression surface writes nothing")
+
+    def logs(self, namespace: str, name: str, container: str | None = None) -> str:
+        raise AssertionError("the regression surface reads no logs")
+
+    def events(self, namespace: str, name: str | None = None) -> list[dict[str, Any]]:
+        raise AssertionError("the regression surface reads no events")
+
+
+class _HealthReader:
+    """The monitoring health reading the regression surface takes."""
+
+    def __init__(self, health: dict[str, bool]) -> None:
+        self._health = health
+
+    def metrics(self, query: str) -> list[dict[str, Any]]:
+        raise AssertionError("the regression surface reads health only")
+
+    def traces(self, query: str) -> list[dict[str, Any]]:
+        raise AssertionError("the regression surface reads health only")
+
+    def logs(self, query: str) -> list[dict[str, Any]]:
+        raise AssertionError("the regression surface reads health only")
+
+    def health(self) -> dict[str, bool]:
+        return self._health
+
+
+def _deployment(name: str, wanted: int, ready: int) -> dict[str, Any]:
+    return {"metadata": {"name": name}, "spec": {"replicas": wanted}, "status": {"readyReplicas": ready}}
+
+
+def test_replica_regressions_name_each_unready_deployment() -> None:
+    # Issue #53: every unready workload names itself, so one already-unhealthy
+    # deployment cannot hide another deployment's regression behind one
+    # aggregate flag.
+    admin = _DeploymentLister(
+        [_deployment("frontend", 1, 1), _deployment("adventure", 2, 1), _deployment("currency", 1, 0)]
+    )
+    assert cli.replica_regressions(admin) == ["workload-ready-replicas:adventure", "workload-ready-replicas:currency"]
+
+
+def test_real_regressions_name_each_unhealthy_component() -> None:
+    admin = _DeploymentLister([_deployment("frontend", 1, 1)])
+    reader = _HealthReader(
+        {"grafana": False, "otel-collector": True, "prometheus": True, "jaeger": False, "opensearch": True}
+    )
+    assert cli.real_regressions(admin, reader) == ["monitoring-health:grafana", "monitoring-health:jaeger"]
