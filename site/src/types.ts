@@ -44,6 +44,15 @@ export type ResultsFile = {
   rows: ResultsRow[];
 };
 
+/** One tool call a model made. Every recording's entries carry these four keys; `result`
+ * holds the tool's parsed output — an object, an array or a string. */
+export type ToolCall = {
+  tool: string;
+  arguments: Record<string, unknown>;
+  result: Record<string, unknown> | unknown[] | string;
+  is_error: boolean;
+};
+
 /** One model call. The cache keys appear only in the hosted models' recordings. */
 export type Step = {
   index: number;
@@ -54,7 +63,7 @@ export type Step = {
   tokens: { input: number; output: number; cache_read?: number; cache_creation?: number };
   /** Present only when the model spent money. */
   cost_usd?: number;
-  tools: { arguments: Record<string, unknown>; is_error: boolean; result: string }[];
+  tools: ToolCall[];
 };
 
 /** The customer checks and what each surface was observed to do. */

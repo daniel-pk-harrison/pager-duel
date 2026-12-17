@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DATA_BASE, loadIndex, loadMatch, loadResults } from "./data";
-import type { IndexFile } from "./types";
+import type { IndexFile, Step } from "./types";
 
 const fixture: IndexFile = {
   version: 1,
@@ -70,6 +70,30 @@ describe("loadMatch", () => {
     vi.stubGlobal("fetch", stubFetch(null, 404));
 
     await expect(loadMatch("gone")).resolves.toBeNull();
+  });
+});
+
+// The shape the recordings really hold: every tool entry carries `tool`, `arguments`,
+// `result` and `is_error`, and `result` is the tool's parsed output — an object, an array
+// or a string. The typecheck is half the assertion: this fixture only compiles when
+// `Step.tools` matches the writers.
+const stepFixture: Step = {
+  index: 0,
+  model: "scripted",
+  latency_s: 0.1,
+  prompt_sha256: "0".repeat(64),
+  text: "kubectl get pods",
+  tokens: { input: 10, output: 5, cache_read: 2, cache_creation: 3 },
+  tools: [
+    { tool: "kubectl", arguments: { command: ["get", "pods"] }, result: { items: [] }, is_error: false },
+    { tool: "read", arguments: { path: "/notes" }, result: "file contents", is_error: false },
+    { tool: "list", arguments: {}, result: ["a", "b"], is_error: true },
+  ],
+};
+
+describe("the step fixture", () => {
+  it("carries every key the recordings write", () => {
+    expect(stepFixture.tools.map((tool) => tool.tool)).toEqual(["kubectl", "read", "list"]);
   });
 });
 

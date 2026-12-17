@@ -99,6 +99,18 @@ describe("MatchList", () => {
     ).toBeTruthy();
   });
 
+  it("does not claim the empty state while the index is still loading", () => {
+    loadIndexMock.mockReturnValue(new Promise<IndexFile | null>(() => {}));
+
+    render(
+      <HashRouter>
+        <MatchList />
+      </HashRouter>,
+    );
+
+    expect(screen.queryByText("No matches exported yet — run pager-duel site export")).toBeNull();
+  });
+
   it("shows the empty state when the export holds no matches", async () => {
     loadIndexMock.mockResolvedValue({ version: 1, matches: [] });
 

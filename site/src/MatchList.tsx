@@ -15,7 +15,9 @@ export function formatOutcome(outcome: Outcome): string {
 }
 
 export function MatchList() {
-  const [index, setIndex] = useState<IndexFile | null>(null);
+  // undefined: the fetch has not answered yet — render nothing rather than claim the
+  // empty state before we know it. null: answered, and the export is missing or empty.
+  const [index, setIndex] = useState<IndexFile | null | undefined>(undefined);
 
   // The export is static files fetched once per visit; there is no server to subscribe to.
   useEffect(() => {
@@ -27,6 +29,10 @@ export function MatchList() {
       current = false;
     };
   }, []);
+
+  if (index === undefined) {
+    return null;
+  }
 
   if (index === null || index.matches.length === 0) {
     return (
