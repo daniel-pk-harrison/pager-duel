@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 import yaml
 from mcp.server import Server
 
-from pager_duel import cluster, install, kubeclient, match, monitoring, results, snapshot
+from pager_duel import cluster, install, kubeclient, match, monitoring, results, site, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
 from pager_duel.ledger import (
@@ -1274,6 +1274,19 @@ def cmd_results(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_site_export(args: argparse.Namespace) -> int:
+    """The site's data: the committed recordings, exported as the static JSON the website
+    reads. Read-only over `recordings/`; everything is written under `--out`."""
+    written = site.export(Path(args.recordings), Path(args.out))
+    print(f"wrote {len(written)} files under {args.out}")
+    return 0
+
+
+def cmd_site(args: argparse.Namespace) -> int:
+    """The website's data, dispatched by subcommand like `cluster` is."""
+    return _SITE_COMMANDS[str(args.site_command)](args)
+
+
 def cmd_probe_breaker(args: argparse.Namespace) -> int:
     """One breaker run against the stand-in shop, every step recorded; not a judged match, so no verdict."""
     model = require_local_model(args.model)
@@ -1425,6 +1438,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="the recordings directory (default: %(default)s)",
     )
 
+    site_parser = subcommands.add_parser("site", help="the website's data")
+    site_subcommands = site_parser.add_subparsers(dest="site_command", required=True)
+    export_parser = site_subcommands.add_parser("export", help="recordings to the static JSON the website reads")
+    export_parser.add_argument(
+        "--recordings", type=Path, default=Path("recordings"), help="the recordings directory (default: %(default)s)"
+    )
+    export_parser.add_argument(
+        "--out", type=Path, default=Path("site/public/data"), help="where the JSON is written (default: %(default)s)"
+    )
+
     probe_parser = subcommands.add_parser(
         "probe-breaker", help="run the breaker agent once against the stand-in shop; records every step, judges nothing"
     )
@@ -1443,11 +1466,16 @@ _CLUSTER_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "status": cmd_cluster_status,
 }
 
+_SITE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "export": cmd_site_export,
+}
+
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "match": cmd_match,
     "run": cmd_run,
     "replay-break": cmd_replay_break,
     "results": cmd_results,
+    "site": cmd_site,
     "probe-breaker": cmd_probe_breaker,
 }
 
