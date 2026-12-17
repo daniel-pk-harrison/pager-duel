@@ -4,6 +4,7 @@ No model, no cluster and no network: the fake client serves a small stand-in wor
 and the fake check runner reads it. The agent identity's wiring lives in `tests/cluster/test_kubeclient.py`.
 """
 
+import copy
 import dataclasses
 import json
 from collections.abc import Callable
@@ -1144,12 +1145,42 @@ async def test_a_seeded_recording_makes_the_same_break_a_repeat(tmp_path: Path) 
     assert [event["side"] for event in events if event["type"] == "steps"] == ["breaker"]
 
 
-# The free-break engine (issue #42): invent once.
+# The free-break engine (issue #42): invent once, replay for every on-call model.
+
+
+class RecordingClient(FakeClient):
+    """A fake client that records a snapshot of every resource a match applies, so a test can
+    see what was written to the shop — and in what order. The snapshot is taken at apply time:
+    the fake world's later writes mutate the same nested dicts."""
+
+    def __init__(self, resources: dict[str, dict[str, dict[str, Any]]]) -> None:
+        super().__init__(resources)
+        self.applied: list[dict[str, Any]] = []
+
+    def apply(self, kind: str, namespace: str, resource: dict[str, Any]) -> None:
+        self.applied.append(copy.deepcopy(resource))
+        super().apply(kind, namespace, resource)
 
 
 def _free_plan() -> match.MatchPlan:
     """The plan a free break is invented under: no script, the breaker is a model."""
     return dataclasses.replace(_plan(), break_name=None)
+
+
+async def _accepted_invention(tmp_path: Path, name: str = "invention", label: str = "free") -> match.Invention:
+    """One invented-and-validated break on the fake world: the wrong-port breaker, the fake rounds."""
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    return await match.invent_break(
+        _free_plan(),
+        break_label=label,
+        recording=tmp_path / f"{name}.jsonl",
+        agent_factory=_factory(client, changes),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
 
 
 @pytest.mark.anyio
@@ -1274,6 +1305,184 @@ async def test_a_budget_stopped_breaker_stops_the_invention(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_alert(tmp_path: Path) -> None:
+    """The on-call side of an accepted free break (issue #42): a fresh healthy shop, the
+    invention's diff applied — no breaker plays, nothing re-validates — the on-call paged with
+    exactly the invention's alert, and the recording's break event a copy of the invention's."""
+    invention = await _accepted_invention(tmp_path)
+    client = RecordingClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    alerts: list[tuple[str, str]] = []
+    down: list[str] = []
+
+    def oncall_only(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        assert side == "oncall", "the replay never runs a breaker"
+        alerts.append((side, alert))
+        return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=oncall_only,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: down.append("down"),
+    )
+
+    assert result.validation is not None
+    assert result.validation.passed
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+    assert result.stopped_by_budget is False
+    # The break sets the frontend's targetPort off 8000, the on-call's fix and the reset
+    # after the verdict put it back: the sequence pins that the referee's apply really ran —
+    # the on-call's own repair would satisfy a mere membership check.
+    assert [resource["spec"]["ports"][0]["targetPort"] for resource in client.applied] == [WRONG_PORT, 8000, 8000], (
+        "the referee applied the accepted break, the on-call fixed it, the reset restored it"
+    )
+    assert alerts == [("oncall", invention.alert)], "the on-call is paged with exactly the invention's alert"
+    assert down == ["down"]
+
+    events = read_events(result.recording_path)
+    # schema, match, health, break, steps, checks x3 (hold x2 and post-restart), verdict, checks.
+    assert " ".join(event["type"] for event in events) == (
+        "schema match health break steps checks checks checks verdict checks"
+    )
+    assert events[1]["break"] == "free"
+    break_event = next(event for event in events if event["type"] == "break")
+    assert invention.event is not None
+    assert {key: value for key, value in break_event.items() if key != "ts"} == json.loads(json.dumps(invention.event))
+    oncall_steps = next(event for event in events if event["type"] == "steps")
+    assert oncall_steps["alert"] == invention.alert
+    verdict_event = next(event for event in events if event["type"] == "verdict")
+    assert verdict_event["won"] is True
+
+
+@pytest.mark.anyio
+async def test_a_budget_stopped_oncall_stops_the_replayed_match(tmp_path: Path) -> None:
+    """The on-call side hits the budget mid-fix: the replayed match ends honestly — the break
+    copy still recorded, the partial on-call steps kept with their spend, no verdict, and the
+    result says the budget stopped it."""
+    invention = await _accepted_invention(tmp_path)
+    client = FakeClient(_healthy())
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=lambda side, model, server, alert: BudgetStopAgent(),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+
+    assert result.stopped_by_budget is True
+    assert result.verdict is None
+    assert result.validation is not None
+    assert result.validation.passed, "the replay carries the invention's validation"
+
+    events = read_events(result.recording_path)
+    assert not [event for event in events if event["type"] == "verdict"]
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert [(event["side"], event["stopped_by"], len(event["steps"])) for event in steps_events] == [
+        ("oncall", "budget", 1)
+    ]
+    assert steps_events[0]["steps"][0]["cost_usd"] == 0.01, "the partial on-call step keeps its spend"
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["diff"], "the break copy is recorded even when the page never lands"
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_refuses_an_invention_that_was_never_accepted(tmp_path: Path) -> None:
+    """A rejected or budget-stopped invention pages nobody: the replay refuses it, and the
+    cluster still comes down in the finally."""
+    down: list[str] = []
+    client = FakeClient(_healthy())
+    rejected = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "rejected.jsonl",
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+    assert not rejected.validation.passed
+
+    with pytest.raises(ValueError, match="accepted"):
+        await match.play_replayed_match(
+            _free_plan(),
+            recording=tmp_path / "replay.jsonl",
+            invention=rejected,
+            agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+            kubeconfig=KUBECONFIG,
+            client_factory=lambda: (client, client),
+            check_runner=_fake_rounds(client),
+            teardown=lambda: down.append("down"),
+        )
+    assert down == ["down"]
+
+    # A breaker that ran out of budget mid-invention is refused too: the run engine must not
+    # page anyone for a break that was never finished measuring.
+    stopped = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "stopped.jsonl",
+        agent_factory=lambda side, model, server, alert: BudgetStopAgent(),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+    assert stopped.stopped_by_budget
+    stopped_down: list[str] = []
+    with pytest.raises(ValueError, match="accepted"):
+        await match.play_replayed_match(
+            _free_plan(),
+            recording=tmp_path / "replay-stopped.jsonl",
+            invention=stopped,
+            agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+            kubeconfig=KUBECONFIG,
+            client_factory=lambda: (client, client),
+            check_runner=_fake_rounds(client),
+            teardown=lambda: stopped_down.append("down"),
+        )
+    assert stopped_down == ["down"]
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_takes_its_label_from_the_invention(tmp_path: Path) -> None:
+    """One break label in the replayed recording (issue #42 review): the match event and the
+    break copy both carry the invention's own label, so a caller cannot make the recording
+    tell two labels for one break."""
+    invention = await _accepted_invention(tmp_path, name="labelled", label="free-7")
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(
+            lambda: apply_diff(client, NS, invert_diff(changes))
+        ),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+
+    events = read_events(result.recording_path)
+    match_event = next(event for event in events if event["type"] == "match")
+    break_event = next(event for event in events if event["type"] == "break")
+    assert match_event["break"] == "free-7"
+    assert break_event["break"] == "free-7"
+
+
+@pytest.mark.anyio
 async def test_a_shop_that_never_warmed_up_invents_nothing(tmp_path: Path) -> None:
     """The warm-up never passes: the Invention carries the same shape as a budget stop's minus
     the stop — no diff, no alert, a failed validation with no rules, no break event — and the
@@ -1313,5 +1522,44 @@ async def test_a_shop_that_never_warmed_up_invents_nothing(tmp_path: Path) -> No
     assert " ".join(event["type"] for event in events) == "schema match health"
     assert next(event for event in events if event["type"] == "health")["passed"] is False
     assert not [event for event in events if event["type"] == "steps"]
+    assert not [event for event in events if event["type"] == "break"]
+    assert not [event for event in events if event["type"] == "verdict"]
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_on_a_shop_that_never_warmed_up_records_no_match(tmp_path: Path) -> None:
+    """The replay's warm-up never passes: the accepted break is never applied and nobody is
+    paged — the result carries no validation and no verdict, and the recording holds the
+    failed health round and nothing after it. The run engine reads this shape as "no match
+    on this shop"."""
+    invention = await _accepted_invention(tmp_path, name="warmup")
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    def failing_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[], failed=[check.name for check in checks], observed={})
+
+    def never_paged(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("the on-call is never paged when the shop never warmed up")
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=never_paged,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=failing_round,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert result.validation is None
+    assert result.verdict is None
+    assert result.stopped_by_budget is False
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(result.recording_path)
+    # schema, match, health: the break is never applied, so nothing follows the failed health round.
+    assert " ".join(event["type"] for event in events) == "schema match health"
     assert not [event for event in events if event["type"] == "break"]
     assert not [event for event in events if event["type"] == "verdict"]
