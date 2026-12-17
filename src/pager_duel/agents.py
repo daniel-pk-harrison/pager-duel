@@ -15,7 +15,9 @@ every `Step` so the recording shows which prompt version played.
 
 A refusal is the model's own stop reason or a refusal detected from its
 structured output — no tool calls plus refusal language — recorded as
-`stopped_by == "refusal"` and never retried.
+`stopped_by == "refusal"` and never retried. A hosted side that runs out of
+budget ends the same clean way — `stopped_by == "budget"` — keeping the steps
+recorded so far, so the stop is visible in the recording without a new event type.
 The on-call side's user message is the alert and nothing else: never the
 breaker's identity, the diff, model names or break scripts.
 """
@@ -35,9 +37,9 @@ from mcp import Client
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent
 
-from pager_duel.models import ModelAdapter, StepResult, ToolCall, ToolSpec, Usage
+from pager_duel.models import BudgetExhausted, ModelAdapter, StepResult, ToolCall, ToolSpec, Usage
 
-type StoppedBy = Literal["done", "step-limit", "time-limit", "refusal"]
+type StoppedBy = Literal["done", "step-limit", "time-limit", "refusal", "budget"]
 
 # Refusal language, matched case-insensitively in a step with no tool calls.
 # Anchored to first-person phrases so ordinary prose ("the shop will not recover")
@@ -233,7 +235,11 @@ class _Loop:
                 return {"stopped_by": "step-limit", "draft": None, "pending": []}
             if clock() - started >= wall_clock_s:
                 return {"stopped_by": "time-limit", "draft": None, "pending": []}
-            result = adapter.complete(state["messages"], specs)
+            try:
+                result = adapter.complete(state["messages"], specs)
+            except BudgetExhausted:
+                # The same shape as the limit paths: the side ends cleanly, its steps kept.
+                return {"stopped_by": "budget", "draft": None, "pending": []}
             draft = _Draft(
                 index=len(state["steps"]),
                 model=result.model,

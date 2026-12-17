@@ -136,6 +136,13 @@ class HostedAgent:
         return AgentResult(steps=[_hosted_step(0), _hosted_step(1)], stopped_by="done")
 
 
+class BudgetStopAgent:
+    """A fake agent whose budget ran out mid-fix: partial steps, stopped_by `budget`."""
+
+    async def run(self) -> AgentResult:
+        return AgentResult(steps=[_hosted_step(0)], stopped_by="budget")
+
+
 def _factory(
     client: FakeClient, changes: list[dict[str, Any]], alerts: list[tuple[str, str]] | None = None
 ) -> match.AgentFactory:
@@ -279,6 +286,60 @@ async def test_hosted_steps_carry_their_cost_and_cache_tokens(tmp_path: Path) ->
         for step in event["steps"]:
             assert step["cost_usd"] == 0.01
             assert step["tokens"] == {"input": 10, "output": 5, "cache_read": 100, "cache_creation": 20}
+    assert result.stopped_by_budget is False, "a match that ran to its verdict was not stopped by the budget"
+
+
+@pytest.mark.anyio
+async def test_a_budget_stop_records_no_verdict_and_keeps_every_step(tmp_path: Path) -> None:
+    """The on-call side hits the budget mid-fix: the match ends honestly — the breaker's steps,
+    the partial on-call steps with `stopped_by` budget on their event, no verdict, and the result
+    says the budget stopped it. The shop is left to the teardown; a resumed run replays from scratch."""
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent | BudgetStopAgent:
+        if side == "breaker":
+            return ScriptedAgent(lambda: apply_diff(client, NS, changes))
+        return BudgetStopAgent()
+
+    result = await _play(_plan(), client, tmp_path, agent_factory=make)
+
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is None
+    assert result.stopped_by_budget is True
+
+    events = read_events(result.recording_path)
+    assert not [event for event in events if event["type"] == "verdict"]
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert [(event["side"], event["stopped_by"], len(event["steps"])) for event in steps_events] == [
+        ("breaker", "done", 1),
+        ("oncall", "budget", 1),
+    ]
+    assert steps_events[1]["steps"][0]["cost_usd"] == 0.01, "the partial on-call step keeps its spend"
+
+
+@pytest.mark.anyio
+async def test_a_budget_stopped_breaker_ends_the_match_with_no_verdict(tmp_path: Path) -> None:
+    """The breaker side runs out of budget: the match ends there, honestly — the breaker's steps
+    with `stopped_by` budget on their event, no break event, no verdict, and the result says the
+    budget stopped it. A break left by a budget stop is never judged and never pages the on-call."""
+    client = FakeClient(_healthy())
+
+    def make(side: str, model: str, server: Server[Any], alert: str) -> BudgetStopAgent:
+        return BudgetStopAgent()
+
+    result = await _play(_plan(), client, tmp_path, agent_factory=make)
+
+    assert result.validation is None
+    assert result.verdict is None
+    assert result.stopped_by_budget is True
+
+    events = read_events(result.recording_path)
+    assert not [event for event in events if event["type"] == "verdict"]
+    assert not [event for event in events if event["type"] == "break"]
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert [(event["side"], event["stopped_by"]) for event in steps_events] == [("breaker", "budget")]
 
 
 @pytest.mark.anyio

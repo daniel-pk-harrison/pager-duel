@@ -14,7 +14,7 @@ from mcp.server import Server
 from pager_duel import cli, match
 from pager_duel.checks import Check, Expect
 from pager_duel.ledger import BudgetLedger
-from pager_duel.models import KNOWN_MODELS, ModelAdapter
+from pager_duel.models import KNOWN_MODELS, ModelAdapter, ModelCallError
 from pager_duel.recording import append_event
 
 
@@ -81,7 +81,7 @@ def test_the_stand_in_match_constructs_no_monitoring_reader(monkeypatch: pytest.
         pytest.fail("the stand-in path constructed a monitoring reader")
 
     async def stand_in_match(*args: object, **kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.monitoring, "MonitoringReaderImpl", no_reader)
     monkeypatch.setattr(cli.match, "play_match", stand_in_match)
@@ -155,7 +155,7 @@ def test_the_committed_inventory_passes_the_matches_validation(monkeypatch: pyte
     _patch_match_lifecycle(monkeypatch, tmp_path)
 
     async def stand_in_match(*args: object, **kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.install, "install_real", _noop)
     monkeypatch.setattr(cli.match, "play_match", stand_in_match)
@@ -187,7 +187,7 @@ def test_omitting_break_plays_a_free_match_with_the_local_model(
     async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
         plans.append(plan)
         factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.match, "play_match", capture_match)
     assert cli.main(["match", "--on-call", "qwen4-35b", "--keep"]) == 0
@@ -249,7 +249,7 @@ def test_the_breaker_agent_gets_the_seeded_fingerprints_and_the_plan_limits(
     async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
         plans.append(plan)
         factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.match, "play_match", capture_match)
 
@@ -372,6 +372,11 @@ def test_breaker_model_with_break_names_both_flags(monkeypatch: pytest.MonkeyPat
     assert calls == []
 
 
+def _synthetic_keys() -> list[str]:
+    """Stands in for the owner's key file: a synthetic key, never the real one."""
+    return ["sk-ant-synthetic-cli-key"]
+
+
 def _tmp_budget_ledger(tmp_path: Path) -> Callable[[float], BudgetLedger]:
     """A `_budget_ledger` replacement keeping the global spend ledger under the test's tmp_path."""
 
@@ -466,14 +471,121 @@ def test_an_invalid_cluster_name_is_refused_before_a_ledger_exists(
     assert created == [], "a refused invocation must not create the spend ledger at all"
 
 
+def test_all_keys_failed_surfaces_as_a_clean_error_before_any_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Every hosted key failing stops the run with a clean error and exit 1: no traceback,
+    no verdict, no silent skip of the match."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    monkeypatch.setattr(cli, "read_keys", lambda: ["sk-ant-synthetic-one"])
+
+    async def every_key_failed(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        raise ModelCallError("every hosted key failed; the run stops with an error, never a silent skip")
+
+    monkeypatch.setattr(cli.match, "play_match", every_key_failed)
+    code = cli.main(
+        [
+            "match",
+            "--break",
+            "standin-wrong-port",
+            "--on-call",
+            "claude-sonnet-5-5",
+            "--hosted",
+            "--cap",
+            "400",
+            "--keep",
+        ]
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "every hosted key failed" in out.err
+    assert "verdict" not in out.out
+    assert "recording:" not in out.out
+
+
+def test_a_missing_key_file_is_a_clean_refusal_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A missing or empty key file is refused before cluster_up: no wasted cluster cycle, no traceback."""
+
+    def never_up(name: str, kubeconfig: Path) -> None:
+        pytest.fail("the cluster came up before the key file was read")
+
+    def no_keys() -> list[str]:
+        raise ValueError("No key file. The owner supplies the hosted-model keys, one per line.")
+
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    monkeypatch.setattr(cli.cluster, "cluster_up", never_up)
+    monkeypatch.setattr(cli, "read_keys", no_keys)
+    code = cli.main(["match", "--on-call", "claude-sonnet-5-5", "--hosted", "--cap", "400", "--keep"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "error:" in err
+    assert "No key file" in err
+
+
+def test_the_spend_report_prints_the_committed_total_and_the_remaining(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Every hosted run reports its real cost and what is left: the committed total and the
+    remaining, read from the ledger the run committed to."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+    seeded = BudgetLedger(tmp_path / "budget.db", 400.0)
+    seeded.commit(12.50, model="claude-sonnet-5-5")
+    seeded.close()
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    monkeypatch.setattr(cli, "read_keys", lambda: ["sk-ant-synthetic-one"])
+
+    async def stand_in_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
+
+    monkeypatch.setattr(cli.match, "play_match", stand_in_match)
+    code = cli.main(
+        [
+            "match",
+            "--break",
+            "standin-wrong-port",
+            "--on-call",
+            "claude-sonnet-5-5",
+            "--hosted",
+            "--cap",
+            "400",
+            "--keep",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "hosted spend committed: $12.50 of $400.00 cap" in out
+    assert "$387.50 remaining" in out
+
+
+def test_a_budget_stop_is_reported_without_a_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A match the budget stopped prints `stopped by budget`: no verdict line, ever."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+
+    async def budget_stopped_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=True)
+
+    monkeypatch.setattr(cli.match, "play_match", budget_stopped_match)
+    code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "stopped by budget" in out
+    assert "verdict" not in out
+
+
 def test_a_hosted_on_call_reaches_the_match_with_its_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _patch_match_lifecycle(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    monkeypatch.setattr(cli, "read_keys", _synthetic_keys)
     plans: list[match.MatchPlan] = []
 
     async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
         plans.append(plan)
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.match, "play_match", capture_match)
     code = cli.main(
@@ -497,11 +609,12 @@ def test_a_hosted_on_call_reaches_the_match_with_its_model(monkeypatch: pytest.M
 def test_a_hosted_breaker_model_reaches_a_free_match(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _patch_match_lifecycle(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    monkeypatch.setattr(cli, "read_keys", _synthetic_keys)
     plans: list[match.MatchPlan] = []
 
     async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
         plans.append(plan)
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.match, "play_match", capture_match)
     code = cli.main(
@@ -541,7 +654,7 @@ def test_both_factories_wire_the_oncall_limits(monkeypatch: pytest.MonkeyPatch, 
     async def capture_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
         plans.append(plan)
         factories.append(cast("match.AgentFactory", kwargs["agent_factory"]))
-        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None)
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
 
     monkeypatch.setattr(cli.match, "play_match", capture_match)
     assert cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"]) == 0

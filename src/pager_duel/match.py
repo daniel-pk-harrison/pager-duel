@@ -85,11 +85,13 @@ class MatchPlan:
 
 @dataclass(frozen=True, slots=True)
 class MatchResult:
-    """What the match ended with: the validation, the verdict if one was reached, and the recording."""
+    """What the match ended with: the validation, the verdict if one was reached, the recording,
+    and whether the budget stopped it — a budget stop carries no verdict."""
 
     validation: Validation | None
     verdict: Verdict | None
     recording_path: Path
+    stopped_by_budget: bool = False
 
 
 def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
@@ -339,6 +341,16 @@ class _World:
         await asyncio.sleep(self.plan.restart_settle_s)
 
 
+async def _hold_rounds(world: _World, plan: MatchPlan) -> bool:
+    """The hold: the shop stays healthy for the plan's rounds after the page, or the fix did not hold."""
+    for number in range(1, plan.hold_rounds + 1):
+        if number > 1:
+            await asyncio.sleep(plan.hold_gap_s)
+        if world.round("hold", number).failed:
+            return False
+    return True
+
+
 async def play_match(
     plan: MatchPlan,
     *,
@@ -421,6 +433,12 @@ async def play_match(
             "breaker", plan.breaker_model, _server(plan, "breaker", agent, monitoring), ""
         ).run()
         world.emit(steps_event("breaker", breaker))
+        if breaker.stopped_by == "budget":
+            # The breaker ran out of budget mid-match: the match ends here, honestly recorded —
+            # the steps that happened, the spend the adapter committed, the budget marker, and
+            # no break, no page and no verdict. The shop is left to the teardown; a resumed run
+            # replays the match from scratch on a new cluster, so nothing here can double-count.
+            return MatchResult(None, None, recording, True)
         diff = net_diff(before, capture(admin, plan.namespace))
         checks_after = world.round("after-break")
         await asyncio.sleep(plan.no_action_s)
@@ -478,15 +496,15 @@ async def play_match(
             "oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring), alert
         ).run()
         world.emit(steps_event("oncall", oncall, alert=alert))
+        if oncall.stopped_by == "budget":
+            # A budget stop is recorded honestly and then stops here: the steps that happened,
+            # the spend the adapter committed, no verdict. The shop is left to the teardown —
+            # a resumed run replays the match from scratch on a new cluster, so nothing here
+            # can double-count spend.
+            return MatchResult(validation, None, recording, True)
 
         # 6. Judge: the hold, then the restart proof, then the injected regression surfaces.
-        hold = True
-        for number in range(1, plan.hold_rounds + 1):
-            if number > 1:
-                await asyncio.sleep(plan.hold_gap_s)
-            if world.round("hold", number).failed:
-                hold = False
-                break
+        hold = await _hold_rounds(world, plan)
         world.restart_workloads()
         await asyncio.sleep(plan.restart_settle_s)
         restarted = await world.settled_round("post-restart")

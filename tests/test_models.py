@@ -6,13 +6,16 @@ import threading
 import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from pager_duel.ledger import BudgetLedger, KeyRing
 from pager_duel.models import (
     KNOWN_MODELS,
+    BudgetExhausted,
     HostedAnthropicAdapter,
     HostedKeyError,
     LocalOpenAIAdapter,
@@ -425,6 +428,102 @@ def test_an_auth_or_credit_failure_is_a_key_error() -> None:
     assert not isinstance(raised.value, HostedKeyError)
     assert len(captured) == 1
     assert HOSTED_KEY not in str(raised.value)
+
+
+def test_a_key_failure_switches_without_consuming_a_retry_and_commits_only_the_success(
+    tmp_path: Path,
+) -> None:
+    """A 401 on the first key is answered by the ring switching to the second: the same request is
+    re-sent without consuming the retry budget, and only the successful call's cost is committed."""
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    ring = KeyRing(["sk-ant-synthetic-one", "sk-ant-synthetic-two"], ledger)
+    transport, captured = hosted_transport(
+        (401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}}, {}),
+        (200, anthropic_message(usage={"input_tokens": 100, "output_tokens": 50}), {}),
+    )
+    adapter = HostedAnthropicAdapter(
+        ring.current_key(),
+        "claude-sonnet-5-5",
+        transport=transport,
+        ring=ring,
+        budget=ledger,
+        max_retries=0,
+    )
+    result = adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert result.text == "hi"
+    assert len(captured) == 2, "the re-send happens even with zero retries left: a key switch is not a retry"
+    assert captured[0].headers["x-api-key"] == "sk-ant-synthetic-one"
+    assert captured[1].headers["x-api-key"] == "sk-ant-synthetic-two"
+    expected = (100 * 2.0 + 50 * 10.0) / 1e6
+    assert ledger.committed_usd() == pytest.approx(expected, abs=1e-12), "only the successful call is committed"
+    assert ledger.key_switches() == [1]
+    ledger.close()
+
+
+def test_every_key_failing_is_a_clean_error_with_no_key_material(tmp_path: Path) -> None:
+    """Every key 401ing stops the run with a `ModelCallError` saying every hosted key failed:
+    never a silent skip, and no key material anywhere in the message."""
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    ring = KeyRing(["sk-ant-synthetic-one", "sk-ant-synthetic-two"], ledger)
+    rejected: tuple[int, object, dict[str, str]] = (
+        401,
+        {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}},
+        {},
+    )
+    transport, captured = hosted_transport(rejected, rejected)
+    adapter = HostedAnthropicAdapter(
+        ring.current_key(), "claude-sonnet-5-5", transport=transport, ring=ring, budget=ledger
+    )
+    with pytest.raises(ModelCallError) as raised:
+        adapter.complete([{"role": "user", "content": "hi"}], [])
+    message = str(raised.value)
+    assert "every hosted key failed" in message
+    assert "sk-ant-synthetic" not in message
+    assert len(captured) == 2, "each key got exactly one request"
+    assert ledger.committed_usd() == 0.0
+    ledger.close()
+
+
+def test_the_next_call_after_a_switch_starts_on_the_healthy_key(tmp_path: Path) -> None:
+    """A key switch outlives the call that made it: the next `complete` starts on the ring's key,
+    so the dead key is never re-sent and the healthy key is never starved."""
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    ring = KeyRing(["sk-ant-synthetic-one", "sk-ant-synthetic-two"], ledger)
+    rejected: tuple[int, object, dict[str, str]] = (
+        401,
+        {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}},
+        {},
+    )
+    transport, captured = hosted_transport(
+        rejected,
+        (200, anthropic_message(usage={"input_tokens": 100, "output_tokens": 50}), {}),
+        (200, anthropic_message(usage={"input_tokens": 100, "output_tokens": 50}), {}),
+    )
+    adapter = HostedAnthropicAdapter(
+        ring.current_key(), "claude-sonnet-5-5", transport=transport, ring=ring, budget=ledger, max_retries=0
+    )
+    adapter.complete([{"role": "user", "content": "hi"}], [])
+    adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert [request.headers["x-api-key"] for request in captured] == [
+        "sk-ant-synthetic-one",
+        "sk-ant-synthetic-two",
+        "sk-ant-synthetic-two",
+    ]
+    ledger.close()
+
+
+def test_a_ledger_past_the_margin_refuses_before_any_request(tmp_path: Path) -> None:
+    """The budget is checked before the call, never after: a ledger at the safety margin raises
+    `BudgetExhausted` and the transport records zero calls."""
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    ledger.commit(395.0, model="claude-sonnet-5-5")
+    transport, captured = hosted_transport((200, anthropic_message(), {}))
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport, budget=ledger)
+    with pytest.raises(BudgetExhausted):
+        adapter.complete([{"role": "user", "content": "hi"}], [])
+    assert captured == [], "the check happens before the request, so no request was sent"
+    assert ledger.committed_usd() == 395.0, "nothing was committed"
+    ledger.close()
 
 
 def test_a_rate_limited_call_is_retried_and_then_answered() -> None:
