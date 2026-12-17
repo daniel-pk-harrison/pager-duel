@@ -17,7 +17,7 @@ import pytest
 from mcp.server import Server
 
 from pager_duel.agents import BreakerAgent, OncallAgent
-from pager_duel.models import StepResult, ToolCall, Usage
+from pager_duel.models import BudgetExhausted, StepResult, ToolCall, Usage
 from pager_duel.tools import make_server
 
 NS = "shop"
@@ -59,6 +59,19 @@ class FakeAdapter:
         if self._clock is not None:
             self._clock.advance(self._advance_s)
         return self._answers.pop(0)
+
+
+class BudgetStopAdapter:
+    """A scripted model that runs out of budget mid-fix: one tool-calling answer, then the budget."""
+
+    def __init__(self) -> None:
+        self.received = 0
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[Any], *, model: str | None = None) -> StepResult:
+        self.received += 1
+        if self.received == 1:
+            return _answer(calls=(("k8s_get", {"kind": "Deployment", "name": "frontend"}),))
+        raise BudgetExhausted("the spend ledger has reached the safety margin")
 
 
 class FakeClock:
@@ -230,6 +243,19 @@ async def test_oncall_alert_leaks_no_cause() -> None:
     assert ALERT.casefold() in seen
     for leak in LEAKS:
         assert leak.casefold() not in seen, leak
+
+
+@pytest.mark.anyio
+async def test_budget_exhaustion_ends_the_side_with_the_steps_so_far_recorded() -> None:
+    """The budget stop is the step-limit path's shape: the side ends cleanly, the steps recorded
+    so far are kept, and the stop reason is visible as `budget`."""
+    adapter = BudgetStopAdapter()
+    agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=[], max_steps=10)
+    result = await agent.run()
+    assert result.stopped_by == "budget"
+    assert len(result.steps) == 1
+    assert len(result.steps[0].tool_outcomes) == 1, "the step the tool round finished before the budget ran out is kept"
+    assert adapter.received == 2, "the refused call never reached a second tool round"
 
 
 @pytest.mark.anyio

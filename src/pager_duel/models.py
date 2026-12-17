@@ -20,6 +20,8 @@ from typing import Any, Protocol, cast
 
 import httpx
 
+from pager_duel.ledger import AllKeysFailed, BudgetLedger, KeyRing
+
 DEFAULT_TIMEOUT_S = 300.0
 DEFAULT_MAX_RETRIES = 3
 BACKOFF_BASE_S = 1.0
@@ -35,6 +37,9 @@ ANTHROPIC_VERSION = "2026-10-21"
 HOSTED_MAX_TOKENS = 16000
 """The per-answer token cap: large enough for a step, small enough to stay under the HTTP timeout."""
 
+ALL_KEYS_FAILED = "every hosted key failed; the run stops with an error, never a silent skip"
+"""The message when the key ring is exhausted: clean, and naming no key material."""
+
 
 class ModelCallError(Exception):
     """The model server did not answer the call: a 4xx, or retries exhausted, a timeout or a bad body."""
@@ -42,6 +47,10 @@ class ModelCallError(Exception):
 
 class HostedKeyError(ModelCallError):
     """A hosted sign-in or credit failure: the key ring answers it by switching to the next key."""
+
+
+class BudgetExhausted(ModelCallError):
+    """The spend ledger reached the cap minus the safety margin: the program stops itself before the next call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,10 +482,19 @@ class HostedAnthropicAdapter:
     """The Anthropic Messages API over plain httpx: the hosted side of the match.
 
     The address is the module constant and never an environment variable, so `ANTHROPIC_BASE_URL`
-    cannot reroute a hosted match even when it is set. The key is a constructor argument, sent only
-    as the `x-api-key` header and never written into an exception, a log or a returned value.
+    cannot reroute a hosted match even when it is set. The key starts as a constructor argument
+    and, with a ring, is the ring's current key at the start of every call; it is sent only as the
+    `x-api-key` header and never written into an exception, a log or a returned value.
     `sleep` and `timeout_s` are injectable so tests run fast and deterministically; `transport`
     lets a test answer every request itself.
+
+    Spend is enforced here, per call: with a `budget`, the ledger is checked before every request
+    (`BudgetExhausted` at the safety margin, so a call in flight always completes and is recorded)
+    and a 2xx answer's cost is committed under the requested model's registry name. Spend is never
+    refunded: a retry after a timeout that still billed counts twice — the design's stated rule.
+    With a `ring`, a sign-in or credit failure moves to the next key and re-sends the same request;
+    the switch does not consume the retry budget, and every key failing is a clean `ModelCallError`
+    that names no key material.
     """
 
     def __init__(
@@ -488,6 +506,8 @@ class HostedAnthropicAdapter:
         max_retries: int = DEFAULT_MAX_RETRIES,
         sleep: Callable[[float], None] = time.sleep,
         transport: httpx.BaseTransport | None = None,
+        ring: KeyRing | None = None,
+        budget: BudgetLedger | None = None,
     ) -> None:
         _price_for(model)
         self.api_key = api_key
@@ -496,6 +516,8 @@ class HostedAnthropicAdapter:
         self.max_retries = max(0, max_retries)
         self._sleep = sleep
         self._transport = transport
+        self.ring = ring
+        self.budget = budget
 
     def complete(
         self, messages: list[dict[str, Any]], tools: list[ToolSpec], *, model: str | None = None
@@ -520,6 +542,8 @@ class HostedAnthropicAdapter:
         started = time.perf_counter()
         response = self._post_with_retries(body)
         text, tool_calls, usage, answered, stop_reason = _parse_message(response, price)
+        if self.budget is not None and usage.cost_usd is not None:
+            self.budget.commit(usage.cost_usd, model=requested)
         return StepResult(
             text=text,
             tool_calls=tool_calls,
@@ -529,11 +553,41 @@ class HostedAnthropicAdapter:
             stop_reason=stop_reason,
         )
 
+    def _active_key(self) -> str:
+        """The key this call starts with: the ring's current key when there is a ring, so a switch
+        outlives the call that made it and the dead key is never re-sent.
+
+        A ring whose every key already failed is the same clean `ModelCallError` as failing the
+        last one mid-call: a message that names no key material.
+        """
+        if self.ring is None:
+            return self.api_key
+        try:
+            return self.ring.current_key()
+        except AllKeysFailed:
+            raise ModelCallError(ALL_KEYS_FAILED) from None
+
+    def _next_key(self, reason: str) -> str:
+        """The next key after a sign-in failure, the switch recorded in the ledger.
+
+        With no ring the failure is the key error itself. Past the last key every hosted key has
+        failed: a clean `ModelCallError` saying so, never a silent skip and never key material.
+        """
+        if self.ring is None:
+            raise HostedKeyError(reason)
+        try:
+            return self.ring.note_failure()
+        except AllKeysFailed:
+            raise ModelCallError(ALL_KEYS_FAILED) from None
+
     def _post_with_retries(self, body: dict[str, Any]) -> httpx.Response:
         """POST the body until the server answers with something that is not retriable, or retries run out."""
-        headers = {"x-api-key": self.api_key, "anthropic-version": ANTHROPIC_VERSION}
+        key = self._active_key()
         attempt = 0
         while True:
+            if self.budget is not None and self.budget.at_margin():
+                raise BudgetExhausted("the spend ledger reached the safety margin: no more hosted calls")
+            headers = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
             try:
                 with httpx.Client(timeout=self.timeout_s, transport=self._transport) as client:
                     response = client.post(f"{ANTHROPIC_API_URL}/v1/messages", json=body, headers=headers)
@@ -544,9 +598,11 @@ class HostedAnthropicAdapter:
                 attempt += 1
                 continue
             if response.status_code in (401, 403):
-                raise HostedKeyError(f"the hosted model server rejected the API key ({response.status_code})")
+                key = self._next_key(f"the hosted model server rejected the API key ({response.status_code})")
+                continue
             if response.status_code == 400 and _is_credit_exhausted(response):
-                raise HostedKeyError("the hosted model key has run out of credit")
+                key = self._next_key("the hosted model key has run out of credit")
+                continue
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt >= self.max_retries:
                     raise ModelCallError(

@@ -38,12 +38,13 @@ from mcp.server import Server
 from pager_duel import cluster, install, kubeclient, match, monitoring, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
-from pager_duel.ledger import BudgetLedger, read_keys
+from pager_duel.ledger import BudgetLedger, KeyRing, read_keys
 from pager_duel.models import (
     KNOWN_MODELS,
     HostedAnthropicAdapter,
     LocalOpenAIAdapter,
     ModelAdapter,
+    ModelCallError,
     ModelSpec,
     Usage,
     resolve_model,
@@ -115,15 +116,18 @@ def _budget_ledger(cap_usd: float) -> BudgetLedger:
     return BudgetLedger(REPO_ROOT / ".runs" / "budget.db", cap_usd)
 
 
-def _adapter_for(name: str, model_url: str | None) -> ModelAdapter:
+def _adapter_for(name: str, model_url: str | None, ring: KeyRing | None, budget: BudgetLedger | None) -> ModelAdapter:
     """One side's adapter from its registry name.
 
-    A hosted side signs in with the owner's first key; `gpt-oss-120b` plays on the
-    owner-started server `--model-url` names (cmd_match's gate has required it before
-    any cluster exists); the standard local model plays on the shared local server.
+    A hosted side signs in through the key ring — the owner's first key now, the next on a
+    sign-in failure — and enforces spend against the shared ledger; `gpt-oss-120b` plays on the
+    owner-started server `--model-url` names (cmd_match's gate has required it before any cluster
+    exists); the standard local model plays on the shared local server.
     """
     if resolve_model(name).hosted:
-        return HostedAnthropicAdapter(read_keys()[0], name)
+        if ring is None:
+            raise ValueError("a hosted side needs the key ring built over the owner's key file")
+        return HostedAnthropicAdapter(ring.current_key(), name, ring=ring, budget=budget)
     if name == SECOND_LOCAL_MODEL:
         if model_url is None:
             raise ValueError(f"{name} needs --model-url naming the owner-started model server's address")
@@ -240,6 +244,8 @@ def _agent_factory(
     changes: list[Change],
     prompt_sha256: str,
     model_url: str | None,
+    ring: KeyRing | None,
+    budget: BudgetLedger | None,
 ) -> match.AgentFactory:
     """The scripted match's agents: the breaker applies the script; the on-call is a real model, any known name."""
 
@@ -247,7 +253,7 @@ def _agent_factory(
         if side == "breaker":
             return _ScriptAgent(admin, NAMESPACE, changes, prompt_sha256)
         return OncallAgent(
-            _adapter_for(model, model_url),
+            _adapter_for(model, model_url, ring, budget),
             server,
             alert=alert,
             max_steps=plan.oncall_max_steps,
@@ -257,7 +263,9 @@ def _agent_factory(
     return make
 
 
-def _free_agent_factory(plan: match.MatchPlan, model_url: str | None) -> match.AgentFactory:
+def _free_agent_factory(
+    plan: match.MatchPlan, model_url: str | None, ring: KeyRing | None, budget: BudgetLedger | None
+) -> match.AgentFactory:
     """The free-breaker match's agents: the breaker is a real model inventing its own break;
     the on-call is a real model, exactly as the scripted match's on-call is.
     """
@@ -265,14 +273,14 @@ def _free_agent_factory(plan: match.MatchPlan, model_url: str | None) -> match.A
     def make(side: Side, model: str, server: Server[Any], alert: str) -> BreakerAgent | OncallAgent:
         if side == "breaker":
             return BreakerAgent(
-                _adapter_for(plan.breaker_model, model_url),
+                _adapter_for(plan.breaker_model, model_url, ring, budget),
                 server,
                 fingerprints_seen=sorted(plan.fingerprints_seen),
                 max_steps=plan.breaker_max_steps,
                 wall_clock_s=plan.wall_clock_s,
             )
         return OncallAgent(
-            _adapter_for(model, model_url),
+            _adapter_for(model, model_url, ring, budget),
             server,
             alert=alert,
             max_steps=plan.oncall_max_steps,
@@ -428,6 +436,26 @@ def _model_gates(args: argparse.Namespace, free: bool) -> tuple[str, ModelSpec, 
     return breaker_model, oncall_spec, ledger
 
 
+def _report_result(result: match.MatchResult, cap_usd: float, committed: float | None, remaining: float | None) -> None:
+    """What the run ended with, as the operator sees it: the outcome line, then the spend report.
+
+    A budget stop carries no verdict — the steps and the committed spend are the record. Every
+    hosted run reports its real cost and what is left (design section 11); a run with no hosted
+    side has no ledger and prints no spend line.
+    """
+    print(f"recording: {result.recording_path}")
+    if result.stopped_by_budget:
+        print("stopped by budget")
+    elif result.verdict is not None:
+        print(f"verdict: {result.verdict.why}")
+    elif result.validation is not None and not result.validation.passed:
+        print("the break did not validate; the on-call was not paged")
+    else:
+        print("the shop was not healthy at the start; there is no match")
+    if committed is not None and remaining is not None:
+        print(f"hosted spend committed: ${committed:.2f} of ${cap_usd:.2f} cap, ${remaining:.2f} remaining")
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     """The one command of north star section 3: create the cluster, play the match, remove the cluster."""
     free = args.break_name is None
@@ -435,7 +463,11 @@ def cmd_match(args: argparse.Namespace) -> int:
     breaker_model, oncall_spec, ledger = _model_gates(args, free)
     kubeconfig = Path(args.kubeconfig)
     committed: float | None = None
+    remaining: float | None = None
     try:
+        # The key ring is built here, before cluster_up: a missing or empty key file is a clean
+        # refusal, never a wasted cluster cycle and never a traceback (the ValueError prints below).
+        ring: KeyRing | None = KeyRing(read_keys(), ledger) if ledger is not None else None
         # A malformed break script fails here, before cluster_up; the teardown
         # below is then a no-op. Omitting --break plays the free mode: the breaker is a model
         # that invents its own break, so there is no script to load.
@@ -479,9 +511,9 @@ def cmd_match(args: argparse.Namespace) -> int:
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
         agent_factory: match.AgentFactory = (
-            _free_agent_factory(plan, args.model_url)
+            _free_agent_factory(plan, args.model_url, ring, ledger)
             if free
-            else _agent_factory(plan, admin, changes, prompt_sha256, args.model_url)
+            else _agent_factory(plan, admin, changes, prompt_sha256, args.model_url, ring, ledger)
         )
         reader: MonitoringReader | None = (
             monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
@@ -501,7 +533,9 @@ def cmd_match(args: argparse.Namespace) -> int:
                     breaks_dir=BREAKS_DIR,
                 )
             )
-        except (OSError, ValueError) as err:
+        except (ModelCallError, OSError, ValueError) as err:
+            # Every hosted key failing surfaces here as a clean error: the run pauses with an
+            # error, never skips a match silently, and no key material ever reaches this line.
             print(f"error: {err}", file=sys.stderr)
             return 1
         finally:
@@ -521,16 +555,9 @@ def cmd_match(args: argparse.Namespace) -> int:
         # database connection open. The committed total is read before the close.
         if ledger is not None:
             committed = ledger.committed_usd()
+            remaining = ledger.remaining_usd()
             ledger.close()
-    print(f"recording: {result.recording_path}")
-    if result.verdict is not None:
-        print(f"verdict: {result.verdict.why}")
-    elif result.validation is not None and not result.validation.passed:
-        print("the break did not validate; the on-call was not paged")
-    else:
-        print("the shop was not healthy at the start; there is no match")
-    if committed is not None:
-        print(f"hosted spend committed: ${committed:.2f} of ${args.cap:.2f} cap")
+    _report_result(result, args.cap, committed, remaining)
     return 0
 
 
