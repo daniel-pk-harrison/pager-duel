@@ -3,6 +3,7 @@
 import json
 import math
 import sqlite3
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,20 +33,27 @@ class BudgetLedger:
 
     def __init__(self, path: Path, cap_usd: float) -> None:
         self._cap_usd = cap_usd
+        # A match plays its agents in a thread pool and every hosted call asks the budget from
+        # that thread, so one connection serves several threads, guarded by the lock.
+        self._lock = threading.Lock()
         # The ledger lives under .runs/, which nothing else creates yet (recording.py
         # mkdirs the same way).
         path.parent.mkdir(parents=True, exist_ok=True)
         # Plain statements on an autocommit connection, no explicit BEGIN: on this
         # machine's Python 3.15.0 an explicit transaction's writes are dropped.
-        self._conn = sqlite3.connect(path, autocommit=True)
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS spend (ts TEXT NOT NULL, model TEXT NOT NULL, usd REAL NOT NULL)"
-        )
-        self._conn.execute("CREATE TABLE IF NOT EXISTS key_switches (ts TEXT NOT NULL, to_key_index INTEGER NOT NULL)")
+        self._conn = sqlite3.connect(path, autocommit=True, check_same_thread=False)
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS spend (ts TEXT NOT NULL, model TEXT NOT NULL, usd REAL NOT NULL)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS key_switches (ts TEXT NOT NULL, to_key_index INTEGER NOT NULL)"
+            )
 
     def committed_usd(self) -> float:
         """The total spend committed so far; spend is never refunded."""
-        rows = self._conn.execute("SELECT COALESCE(SUM(usd), 0.0) FROM spend").fetchall()
+        with self._lock:
+            rows = self._conn.execute("SELECT COALESCE(SUM(usd), 0.0) FROM spend").fetchall()
         return float(rows[0][0])
 
     def remaining_usd(self) -> float:
@@ -60,7 +68,8 @@ class BudgetLedger:
         """Commit one hosted call's cost as a row in the spend table; a negative cost is refused."""
         if cost_usd < 0:
             raise ValueError("A committed cost cannot be negative: spend is never refunded.")
-        self._conn.execute("INSERT INTO spend (ts, model, usd) VALUES (?, ?, ?)", (_now(), model, cost_usd))
+        with self._lock:
+            self._conn.execute("INSERT INTO spend (ts, model, usd) VALUES (?, ?, ?)", (_now(), model, cost_usd))
 
     def at_margin(self) -> bool:
         """Whether the committed spend has reached the cap minus the safety margin."""
@@ -68,16 +77,19 @@ class BudgetLedger:
 
     def note_key_switch(self, to_key_index: int) -> None:
         """Record that the program moved to another key; the index only, never the key material."""
-        self._conn.execute("INSERT INTO key_switches (ts, to_key_index) VALUES (?, ?)", (_now(), to_key_index))
+        with self._lock:
+            self._conn.execute("INSERT INTO key_switches (ts, to_key_index) VALUES (?, ?)", (_now(), to_key_index))
 
     def key_switches(self) -> list[int]:
         """The key indexes the program switched to, in the order the switches happened."""
-        rows = self._conn.execute("SELECT to_key_index FROM key_switches ORDER BY rowid").fetchall()
+        with self._lock:
+            rows = self._conn.execute("SELECT to_key_index FROM key_switches ORDER BY rowid").fetchall()
         return [int(row[0]) for row in rows]
 
     def close(self) -> None:
         """Close the database file; every write is already durable, being on an autocommit connection."""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 def read_keys(path: Path = KEYS_PATH) -> list[str]:
