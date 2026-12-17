@@ -1,5 +1,6 @@
 """The spend ledger and the key ring, a run's state ledger, and the run plan file."""
 
+import json
 import math
 import sqlite3
 from collections.abc import Sequence
@@ -12,6 +13,10 @@ import yaml
 
 SAFETY_MARGIN_USD = 10.0
 KEYS_PATH = Path.home() / ".config" / "pager-duel" / "keys"
+# The version of the stored accepted-break document: a resumed run rebuilds only a payload
+# whose schema it knows, so a row written by an older shape fails closed instead of
+# poisoning a replay.
+ACCEPTED_BREAK_SCHEMA = 1
 # The cluster-name rule the cli enforces (its require_cluster_name); restated here so the
 # dependency stays one-way — the two must agree.
 DEFAULT_CLUSTER = "pager-duel"
@@ -125,21 +130,38 @@ def match_key(break_label: str, breaker_model: str, oncall_model: str) -> str:
     return f"{break_label}|{breaker_model}|{oncall_model}"
 
 
+def break_key(break_label: str, breaker_model: str) -> str:
+    """One invented break's stable identity: the break label and the breaker's model.
+
+    A break is invented once and replayed for every on-call model, so the run ledger keys it
+    apart from any match: `match_key` is this key plus `|<oncall_model>`. Neither part may
+    contain `|`: the run command must reject it in plan break entries, or an invention's
+    mark would collide with a real match's in the `matches` table.
+    """
+    return f"{break_label}|{breaker_model}"
+
+
 class RunLedger:
-    """One run's state file: which of its planned matches are pending, done, or interrupted.
+    """One run's state file: which of its planned matches are pending, done, or interrupted,
+    and the accepted breaks a resumed run replays instead of inventing again.
 
     A done match is skipped on resume; an interrupted one is replayed from scratch, and the
-    final mark overwrites the earlier one either way.
+    final mark overwrites the earlier one either way. An invention's own status rides the
+    same marks under its `break_key`.
     """
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Plain statements on an autocommit connection, no explicit BEGIN: on this
         # machine's Python 3.15.0 an explicit transaction's writes are dropped (see BudgetLedger).
+        self._path = path
         self._conn = sqlite3.connect(path, autocommit=True)
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS matches "
             "(match_key TEXT PRIMARY KEY, status TEXT NOT NULL, recording TEXT, ts TEXT NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS accepted_breaks (break_key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )
 
     def mark_done(self, match_key: str, recording: str) -> None:
@@ -170,6 +192,45 @@ class RunLedger:
             "SELECT recording FROM matches WHERE match_key = ? AND status = 'done'", (match_key,)
         ).fetchall()
         return str(rows[0][0]) if rows else None
+
+    def save_accepted_break(self, break_key: str, payload: dict[str, Any]) -> None:
+        """Store one accepted break as a versioned JSON document, keyed by its `break_key`; a second save overwrites.
+
+        The payload is the accepted break as a resumed run needs it to replay: at minimum the
+        diff, the alert and the validation verdict — enough to rebuild the Invention and the
+        copied break event without inventing again (issue #42). It is stored under the
+        document's `"break"` key beside `"schema"` (ACCEPTED_BREAK_SCHEMA), so a reader can
+        refuse a row whose shape it does not know.
+
+        The payload must be JSON-safe: a diff's `(old, new)` pairs come back as lists, the
+        same normalisation the recordings go through, so a rebuild compares like with like.
+
+        Callers must save the payload *before* marking the invention done: a resumed run that
+        finds a done key with no payload must invent again, never trust the gap.
+        """
+        self._conn.execute(
+            "INSERT INTO accepted_breaks (break_key, payload) VALUES (?, ?) "
+            "ON CONFLICT(break_key) DO UPDATE SET payload = excluded.payload",
+            (break_key, json.dumps({"schema": ACCEPTED_BREAK_SCHEMA, "break": payload})),
+        )
+
+    def accepted_break(self, break_key: str) -> dict[str, Any] | None:
+        """The stored document for a `break_key`, or `None` when nothing was saved under it.
+
+        The document carries `"schema"` and `"break"`; a reader rebuilds only when it knows
+        the schema.
+        """
+        rows = self._conn.execute("SELECT payload FROM accepted_breaks WHERE break_key = ?", (break_key,)).fetchall()
+        if not rows:
+            return None
+        try:
+            return cast("dict[str, Any]", json.loads(str(rows[0][0])))
+        except json.JSONDecodeError as err:
+            # A corrupt row names the file and the key: a resumed run must die saying where
+            # the gap is, not push the operator into sqlite3 by hand.
+            raise ValueError(
+                f"The run ledger {self._path} holds a corrupt accepted-break row for {break_key!r}: {err}."
+            ) from None
 
     def close(self) -> None:
         """Close the database file; every write is already durable, being on an autocommit connection."""

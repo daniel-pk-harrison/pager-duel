@@ -1,7 +1,9 @@
 """The spend ledger and the key ring, the run's state ledger, and the plan file."""
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +14,7 @@ from pager_duel.ledger import (
     KeyRing,
     RunLedger,
     RunPlan,
+    break_key,
     match_key,
     parse_run_plan,
     read_keys,
@@ -361,3 +364,129 @@ def test_invalid_yaml_errors_naming_the_file(tmp_path: Path) -> None:
         parse_run_plan(path)
 
     assert str(path) in str(excinfo.value)
+
+
+def test_break_key_is_stable_and_joins_into_the_match_key() -> None:
+    """One invented break's identity: the break label and the breaker's model, a prefix of the match key."""
+    assert break_key("disk-full", "qwen4-35b") == "disk-full|qwen4-35b"
+    assert break_key("disk-full", "qwen4-35b") == break_key("disk-full", "qwen4-35b")
+    assert match_key("disk-full", "qwen4-35b", "claude-sonnet-5-5") == (
+        break_key("disk-full", "qwen4-35b") + "|claude-sonnet-5-5"
+    )
+
+
+def test_an_accepted_break_round_trips_through_the_run_ledger(tmp_path: Path) -> None:
+    """The accepted break as JSON text: a payload with a nested diff list and a real alert
+    comes back unchanged, an unknown key is None, and a second save overwrites the first."""
+    key = break_key("free", "qwen4-35b")
+    payload = {
+        "diff": [
+            {
+                "op": "update",
+                "kind": "Service",
+                "name": "frontend",
+                "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+            }
+        ],
+        "alert": "The shop is failing customer checks; customers cannot use it.",
+        "validation": {"passed": True, "rules": {"checks_fail": True}, "repeats": False},
+    }
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        led.save_accepted_break(key, payload)
+        assert led.accepted_break(key) == {"schema": 1, "break": payload}
+        assert led.accepted_break("free|another-model") is None
+
+        replacement: dict[str, Any] = {
+            "diff": [],
+            "alert": "another alert",
+            "validation": {"passed": True, "rules": {}, "repeats": False},
+        }
+        led.save_accepted_break(key, replacement)
+        assert led.accepted_break(key) == {"schema": 1, "break": replacement}
+    finally:
+        led.close()
+
+
+def test_an_accepted_break_is_stamped_with_its_schema(tmp_path: Path) -> None:
+    """The stored document is versioned (issue #42 review): a resumed run rebuilds only a
+    payload whose schema it knows, so a stale row fails closed instead of poisoning a replay."""
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        payload: dict[str, Any] = {"diff": [], "alert": "an alert", "validation": {"passed": True}}
+        led.save_accepted_break(break_key("free-0", "qwen4-35b"), payload)
+        document = led.accepted_break(break_key("free-0", "qwen4-35b"))
+        assert document is not None
+        assert document["schema"] == 1
+        assert document["break"] == payload
+    finally:
+        led.close()
+
+
+def test_an_accepted_break_survives_a_reopen(tmp_path: Path) -> None:
+    """The resume scenario itself (issue #42 review): a later process reads back what an
+    earlier run saved — the guarantee that every on-call model faces the identical break
+    depends on the row outliving the process that wrote it."""
+    path = tmp_path / "state.db"
+    key = break_key("free-0", "claude-sonnet-5-5")
+    payload: dict[str, Any] = {
+        "diff": [
+            {
+                "op": "update",
+                "kind": "Service",
+                "name": "frontend",
+                "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+            }
+        ],
+        "alert": "an alert",
+        "validation": {"passed": True, "rules": {}, "repeats": False},
+    }
+    first = RunLedger(path)
+    try:
+        first.save_accepted_break(key, payload)
+        first.mark_done(key, "recordings/m3/x.jsonl")
+    finally:
+        first.close()
+    second = RunLedger(path)
+    try:
+        assert second.status(key) == "done"
+        assert second.accepted_break(key) == {"schema": 1, "break": payload}
+    finally:
+        second.close()
+
+
+def test_a_corrupt_stored_row_names_the_file_and_key(tmp_path: Path) -> None:
+    """A tampered or half-written row fails with a message that says where and which key
+    (issue #42 review): the resumed run dies naming its state file instead of raising a
+    bare parse error that pushes the operator into sqlite3 by hand."""
+    path = tmp_path / "state.db"
+    key = break_key("free-0", "qwen4-35b")
+    writer = RunLedger(path)
+    writer.close()
+    conn = sqlite3.connect(path, autocommit=True)
+    try:
+        conn.execute("INSERT INTO accepted_breaks (break_key, payload) VALUES (?, ?)", (key, "not json"))
+    finally:
+        conn.close()
+    reopened = RunLedger(path)
+    try:
+        with pytest.raises(ValueError, match=key):
+            reopened.accepted_break(key)
+    finally:
+        reopened.close()
+
+
+def test_the_invention_status_reuses_the_match_marks(tmp_path: Path) -> None:
+    """A break's invention status rides the same mark_done/mark_interrupted/status methods as a match's."""
+    key = break_key("free", "qwen4-35b")
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        assert led.status(key) == "pending"
+        led.mark_done(key, "recordings/run/free-invention.jsonl")
+        assert led.status(key) == "done"
+        assert led.recording_of(key) == "recordings/run/free-invention.jsonl"
+        led.mark_interrupted(key)
+        assert led.status(key) == "interrupted"
+        assert led.recording_of(key) is None
+    finally:
+        led.close()
