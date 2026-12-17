@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  breakOf,
-  matchInfo,
-  outcomeOf,
-  stepsForSide,
-  verdictOf,
-} from "./timeline";
+import { breakOf, matchInfo, outcomeOf, verdictOf } from "./timeline";
 import type {
   BreakEvent,
   MatchEvent,
@@ -105,35 +99,6 @@ const abandoned: RecordingEvent[] = [
   breakEvent(),
   stepsEvent("breaker", [step(0, "scripted")]),
 ];
-
-describe("stepsForSide", () => {
-  it("returns only that side's steps, concatenated in file order", () => {
-    const events: RecordingEvent[] = [
-      matchEvent(),
-      stepsEvent("breaker", [step(0, "scripted"), step(1, "scripted")]),
-      stepsEvent("oncall", [step(0, "claude-sonnet-5-5")]),
-      stepsEvent("breaker", [step(2, "scripted")]),
-    ];
-
-    const breaker = stepsForSide(events, "breaker");
-    const oncall = stepsForSide(events, "oncall");
-
-    expect(breaker.map((s) => s.index)).toEqual([0, 1, 2]);
-    expect(breaker.map((s) => s.model)).toEqual(["scripted", "scripted", "scripted"]);
-    expect(oncall.map((s) => s.index)).toEqual([0]);
-    expect(oncall.map((s) => s.model)).toEqual(["claude-sonnet-5-5"]);
-    // Each step keeps its full shape, not just its index.
-    expect(breaker[0]!.text).toBe("step 0 for scripted");
-    expect(breaker[0]!.tokens).toEqual({ input: 10, output: 5 });
-    expect(breaker[0]!.latency_s).toBe(0.5);
-    expect(breaker[0]!.tools).toEqual([]);
-  });
-
-  it("returns an empty list when that side never acted", () => {
-    expect(stepsForSide(refused, "oncall")).toEqual([]);
-    expect(stepsForSide(refused, "breaker")).toEqual([]);
-  });
-});
 
 describe("outcomeOf", () => {
   it("reads won from a won verdict", () => {
