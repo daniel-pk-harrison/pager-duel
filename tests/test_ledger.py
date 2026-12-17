@@ -125,13 +125,14 @@ def test_a_ledger_creates_its_missing_parent_directory(tmp_path: Path) -> None:
 
 def test_the_budget_ledger_serves_the_threads_that_play_the_match(tmp_path: Path) -> None:
     """A match plays its agents in a thread pool, and every hosted call asks the budget from that
-    thread. The ledger is opened on the main thread, so it must serve reads and writes from
-    whichever thread asks — the first hosted run died on a cross-thread connection."""
+    thread: it commits the call's cost, then reads the totals back, all from there. The ledger is
+    opened on the main thread, so it must serve reads and writes from whichever thread asks —
+    the first hosted run died on a cross-thread connection."""
     led = BudgetLedger(tmp_path / "budget.db", cap_usd=20.0)
     try:
-        led.commit(1.5, model="claude-sonnet-5-5")
-        led.note_key_switch(1)
         with ThreadPoolExecutor(max_workers=2) as pool:
+            pool.submit(led.commit, 1.5, model="claude-sonnet-5-5").result()
+            pool.submit(led.note_key_switch, 1).result()
             committed = pool.submit(led.committed_usd).result()
             at_margin = pool.submit(led.at_margin).result()
             switches = pool.submit(led.key_switches).result()
