@@ -1142,3 +1142,176 @@ async def test_a_seeded_recording_makes_the_same_break_a_repeat(tmp_path: Path) 
     assert result.verdict.why == REPEAT_WHY
     # The on-call was never paged: the only steps event is the breaker's.
     assert [event["side"] for event in events if event["type"] == "steps"] == ["breaker"]
+
+
+# The free-break engine (issue #42): invent once.
+
+
+def _free_plan() -> match.MatchPlan:
+    """The plan a free break is invented under: no script, the breaker is a model."""
+    return dataclasses.replace(_plan(), break_name=None)
+
+
+@pytest.mark.anyio
+async def test_invent_break_invents_and_validates_once_without_paging_anyone(tmp_path: Path) -> None:
+    """The breaker side of a free break (issue #42): the break is invented and validated once.
+    The recording holds the match event, the breaker's steps and the break event with its
+    validation verdict — and no on-call steps and no verdict event ever appear."""
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    down: list[str] = []
+
+    def breaker_only(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        assert side == "breaker", "the invention never pages the on-call side"
+        return ScriptedAgent(lambda: apply_diff(client, NS, changes))
+
+    invention = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "invention.jsonl",
+        agent_factory=breaker_only,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: down.append("down"),
+    )
+
+    assert invention.stopped_by_budget is False
+    assert invention.diff, "the invention carries the net diff"
+    assert invention.validation.passed, invention.validation.rules
+    assert invention.alert is not None
+    assert "connection refused" in invention.alert
+    assert invention.repeats is False
+    assert invention.recording == tmp_path / "invention.jsonl"
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(invention.recording)
+    # schema, match, health, steps, checks x4, break.
+    assert " ".join(event["type"] for event in events) == (
+        "schema match health steps checks checks checks checks break"
+    )
+    match_event, break_event = events[1], events[-1]
+    assert match_event["break"] == "free"
+    assert match_event["requested_breaker_model"] == "fake-breaker"
+    assert match_event["requested_oncall_model"] == "fake-oncall"
+    assert break_event["break"] == "free"
+    assert break_event["validation"]["passed"] is True
+    assert all(break_event["validation"]["rules"].values())
+    assert break_event["alert"] == invention.alert
+    # The invention carries the emitted break event verbatim; the recording's copy is JSON's view of it.
+    assert invention.event is not None
+    assert {key: value for key, value in break_event.items() if key != "ts"} == json.loads(json.dumps(invention.event))
+    assert not [event for event in events if event["type"] == "verdict"]
+    assert [event["side"] for event in events if event["type"] == "steps"] == ["breaker"]
+
+
+@pytest.mark.anyio
+async def test_a_break_that_fails_validation_carries_no_alert(tmp_path: Path) -> None:
+    """A breaker whose break fails validation: the Invention says so — failed validation,
+    no alert — and the recorded break event carries no alert either."""
+    client = FakeClient(_healthy())
+    invention = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "invention.jsonl",
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+
+    assert invention.stopped_by_budget is False
+    assert invention.diff == []
+    assert invention.alert is None
+    assert invention.validation.passed is False
+    assert invention.validation.rules["checks_fail"] is False
+
+    events = read_events(invention.recording)
+    break_event = next(event for event in events if event["type"] == "break")
+    assert "alert" not in break_event
+    assert break_event["validation"]["passed"] is False
+    assert invention.event is not None
+    assert "alert" not in invention.event
+    assert not [event for event in events if event["type"] == "verdict"]
+
+
+@pytest.mark.anyio
+async def test_a_budget_stopped_breaker_stops_the_invention(tmp_path: Path) -> None:
+    """The breaker hits the budget mid-invention: the Invention carries the pinned stop shape —
+    stopped, no diff, no alert, a failed validation with no rules and no break event — and the
+    recording holds the breaker's partial steps and nothing else. The spend is already committed."""
+    client = FakeClient(_healthy())
+    down: list[str] = []
+    invention = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "invention.jsonl",
+        agent_factory=lambda side, model, server, alert: BudgetStopAgent(),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: down.append("down"),
+    )
+
+    assert invention.stopped_by_budget is True
+    assert invention.diff == []
+    assert invention.alert is None
+    assert invention.repeats is False
+    # The pinned shape: no validation happened, so the carried verdict is a failed one with no rules.
+    assert invention.validation.passed is False
+    assert invention.validation.rules == {}
+    assert invention.validation.repeats is False
+    assert invention.event is None
+    assert down == ["down"]
+
+    events = read_events(invention.recording)
+    assert not [event for event in events if event["type"] == "break"]
+    assert not [event for event in events if event["type"] == "verdict"]
+    steps_events = [event for event in events if event["type"] == "steps"]
+    assert [(event["side"], event["stopped_by"]) for event in steps_events] == [("breaker", "budget")]
+    assert steps_events[0]["steps"][0]["cost_usd"] == 0.01, "the partial step keeps its spend"
+
+
+@pytest.mark.anyio
+async def test_a_shop_that_never_warmed_up_invents_nothing(tmp_path: Path) -> None:
+    """The warm-up never passes: the Invention carries the same shape as a budget stop's minus
+    the stop — no diff, no alert, a failed validation with no rules, no break event — and the
+    recording holds the failed health round and nothing after it. The run engine tells "no break
+    invented" from "break invented" by this shape, so it is pinned here."""
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    def failing_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[], failed=[check.name for check in checks], observed={})
+
+    def never_played(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("the breaker is never played when the shop never warmed up")
+
+    invention = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "invention.jsonl",
+        agent_factory=never_played,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=failing_round,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert invention.stopped_by_budget is False
+    assert invention.diff == []
+    assert invention.alert is None
+    assert invention.repeats is False
+    assert invention.validation.passed is False
+    assert invention.validation.rules == {}
+    assert invention.event is None
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(invention.recording)
+    # schema, match, health: the breaker is never played, so nothing follows the failed health round.
+    assert " ".join(event["type"] for event in events) == "schema match health"
+    assert next(event for event in events if event["type"] == "health")["passed"] is False
+    assert not [event for event in events if event["type"] == "steps"]
+    assert not [event for event in events if event["type"] == "break"]
+    assert not [event for event in events if event["type"] == "verdict"]
