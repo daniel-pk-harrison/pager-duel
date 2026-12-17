@@ -434,6 +434,44 @@ def test_a_run_whose_local_model_answers_the_wrong_name_stops_before_the_cluster
     assert len(PROBE_REQUESTS) == 1, "exactly one probe was made"
 
 
+def test_a_preflight_probe_to_a_failing_server_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe is a seconds-long check (issue #87): a server that answers 500 costs ONE
+    attempt, not the adapter's retry budget — otherwise a hung server would cost minutes
+    per model before the match stops."""
+    attempts: list[int] = []
+
+    class _FailingHandler(BaseHTTPRequestHandler):
+        """Answers every request with a bare 500 and counts them."""
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            attempts.append(1)
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the fake server quiet."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FailingHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(cli, "LOCAL_MODEL_URL", f"http://127.0.0.1:{server.server_address[1]}")
+        _patch_no_cluster(monkeypatch)
+        with pytest.raises(SystemExit, match="preflight call"):
+            cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"])
+        assert len(attempts) == 1, "the probe is not retried: a failing server costs one attempt"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_a_match_that_answers_the_wrong_model_exits_with_a_clean_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

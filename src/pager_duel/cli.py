@@ -163,9 +163,10 @@ def _preflight_local_models(names: Sequence[str], model_url: str | None) -> None
 
     A local server that answers as a different model than asked would otherwise play the whole
     match under the wrong name; the probe surfaces that — or a server that cannot answer at all —
-    in seconds. The scripted breaker is skipped (it is not a model) and hosted models are not
-    probed here: their identity is checked on every call and their spend is the ring's. The probe
-    call is not recorded. A failed probe is a `SystemExit` naming the model and the server.
+    in seconds: one attempt per model, no retries, so a hung or failing server costs a single
+    timeout at worst. The scripted breaker is skipped (it is not a model) and hosted models are
+    not probed here: their identity is checked on every call and their spend is the ring's. The
+    probe call is not recorded. A failed probe is a `SystemExit` naming the model and the server.
     """
     probed: set[tuple[str, str]] = set()
     for name in names:
@@ -177,7 +178,7 @@ def _preflight_local_models(names: Sequence[str], model_url: str | None) -> None
         if (url, name) in probed:
             continue
         probed.add((url, name))
-        adapter = LocalOpenAIAdapter(url, name, timeout_s=PREFLIGHT_TIMEOUT_S)
+        adapter = LocalOpenAIAdapter(url, name, timeout_s=PREFLIGHT_TIMEOUT_S, max_retries=0)
         try:
             adapter.complete([{"role": "user", "content": PREFLIGHT_PROMPT}], [])
         except ModelIdentityError as err:
