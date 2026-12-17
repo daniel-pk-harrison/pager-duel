@@ -878,6 +878,7 @@ def _write_run_plan(
     breaker_models: list[str] | None = None,
     oncall_models: list[str] | None = None,
     recordings_dir: Path | None = None,
+    cap_usd: int = 12,
 ) -> Path:
     """One run plan file under tmp_path, every key `parse_run_plan` requires."""
     recs = recordings_dir or tmp_path / "recordings"
@@ -889,7 +890,7 @@ def _write_run_plan(
         *(f"  - {name}" for name in breaker_models or [cli.LOCAL_MODEL]),
         "oncall_models:",
         *(f"  - {name}" for name in oncall_models or [cli.LOCAL_MODEL]),
-        "cap_usd: 12",
+        f"cap_usd: {cap_usd}",
         "shop: standin",
         "cluster: pager-duel",
         f'recordings_dir: "{recs}"',
@@ -1384,3 +1385,76 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
             assert ledger.recording_of(key) == "composed.jsonl"
     finally:
         ledger.close()
+
+
+def test_a_lifecycle_failure_is_a_clean_error_and_marks_the_match_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A cluster-lifecycle failure — kind down, install broken — stops the run cleanly: the
+    invention is marked interrupted, the error is one line, and the run exits 1."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    plan_path = _write_run_plan(tmp_path, breaks=["free"])
+
+    def fail_up(name: str, kubeconfig: Path) -> None:
+        raise RuntimeError("kind could not start the node")
+
+    monkeypatch.setattr(cli.cluster, "cluster_up", fail_up)
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    assert "error: kind could not start the node" in capsys.readouterr().err
+    ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "interrupted"
+    finally:
+        ledger.close()
+
+
+def test_a_duplicate_break_entry_is_refused_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two identical entries would share one ledger key: the second match would be silently
+    skipped as done. The plan is refused whole, before any cluster exists."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+
+    async def fake_play(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(Path("composed.jsonl"))
+
+    monkeypatch.setattr(cli.match, "play_match", fake_play)
+    plan_path = _write_run_plan(tmp_path, breaks=["standin-wrong-port", "standin-wrong-port"])
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    assert "duplicate" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_a_cap_usd_of_zero_is_refused_naming_the_plan_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The run has no --cap flag: the cap is the plan file's cap_usd, and the gate names it."""
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    plan_path = _write_run_plan(tmp_path, breaks=["free"], oncall_models=["claude-sonnet-5-5"], cap_usd=0)
+    with pytest.raises(SystemExit, match="cap_usd"):
+        cli.main(["run", "--plan", str(plan_path), "--hosted"])
+    assert calls == []
+
+
+def test_the_run_id_error_names_the_id_the_run_resolved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The default run id is the plan file's stem: when it is not a single segment, the error
+    must name that id, never print 'None' for an id the operator never typed."""
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    recs = tmp_path / "recordings"
+    recs.mkdir()
+    plan_path = tmp_path / "weird\\plan.yaml"
+    plan_path.write_text(
+        "breaks:\n  - free\nbreaker_models:\n  - qwen4-35b\noncall_models:\n  - qwen4-35b\n"
+        "cap_usd: 12\nshop: standin\ncluster: pager-duel\n"
+        f'recordings_dir: "{recs}"\nseen: []\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    err = capsys.readouterr().err
+    assert "must be a single path segment" in err
+    assert "None" not in err
+    assert calls == []
