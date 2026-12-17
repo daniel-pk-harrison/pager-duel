@@ -13,6 +13,10 @@ import yaml
 
 SAFETY_MARGIN_USD = 10.0
 KEYS_PATH = Path.home() / ".config" / "pager-duel" / "keys"
+# The version of the stored accepted-break document: a resumed run rebuilds only a payload
+# whose schema it knows, so a row written by an older shape fails closed instead of
+# poisoning a replay.
+ACCEPTED_BREAK_SCHEMA = 1
 # The cluster-name rule the cli enforces (its require_cluster_name); restated here so the
 # dependency stays one-way — the two must agree.
 DEFAULT_CLUSTER = "pager-duel"
@@ -185,20 +189,29 @@ class RunLedger:
         return str(rows[0][0]) if rows else None
 
     def save_accepted_break(self, break_key: str, payload: dict[str, Any]) -> None:
-        """Store one accepted break as JSON text, keyed by its `break_key`; a second save overwrites.
+        """Store one accepted break as a versioned JSON document, keyed by its `break_key`; a second save overwrites.
 
         The payload is the accepted break as a resumed run needs it to replay: at minimum the
         diff, the alert and the validation verdict — enough to rebuild the Invention and the
-        copied break event without inventing again (issue #42).
+        copied break event without inventing again (issue #42). It is stored under the
+        document's `"break"` key beside `"schema"` (ACCEPTED_BREAK_SCHEMA), so a reader can
+        refuse a row whose shape it does not know.
+
+        Callers must save the payload *before* marking the invention done: a resumed run that
+        finds a done key with no payload must invent again, never trust the gap.
         """
         self._conn.execute(
             "INSERT INTO accepted_breaks (break_key, payload) VALUES (?, ?) "
             "ON CONFLICT(break_key) DO UPDATE SET payload = excluded.payload",
-            (break_key, json.dumps(payload)),
+            (break_key, json.dumps({"schema": ACCEPTED_BREAK_SCHEMA, "break": payload})),
         )
 
     def accepted_break(self, break_key: str) -> dict[str, Any] | None:
-        """The stored payload for a `break_key`, or `None` when nothing was saved under it."""
+        """The stored document for a `break_key`, or `None` when nothing was saved under it.
+
+        The document carries `"schema"` and `"break"`; a reader rebuilds only when it knows
+        the schema.
+        """
         rows = self._conn.execute("SELECT payload FROM accepted_breaks WHERE break_key = ?", (break_key,)).fetchall()
         if not rows:
             return None
