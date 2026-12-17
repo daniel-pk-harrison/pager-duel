@@ -664,9 +664,9 @@ class _Entry:
 class _EntryRecordings:
     """One entry's recording paths, composed before any cluster exists (ruling R4).
 
-    The invention and the replays get their paths from the run; a scripted match's path is
-    composed the way `play_match` composes it, for the existence check — the engine names
-    its own at play time.
+    The run composes every name: the invention's `<stamp>-<label>.jsonl` and each on-call's
+    `<stamp>-<label>-<oncall>.jsonl`, scripted matches included. A scripted name is handed to
+    `play_match`, which writes what it is given instead of naming at play time (issue #72).
     """
 
     per_oncall: list[Path]
@@ -682,12 +682,25 @@ def _refuse_duplicate_breaks(breaks: list[str]) -> None:
         )
 
 
+def _refuse_colliding_labels(entries: list[_Entry]) -> None:
+    """Two entries composing one label would hand two matches one recording file, merging them:
+    a break script named like a free entry's position is the reachable case."""
+    labels = [entry.label for entry in entries]
+    if len(set(labels)) != len(labels):
+        duplicate = next(label for label in labels if labels.count(label) > 1)
+        raise ValueError(
+            f"Two breaks compose the label {duplicate!r}: a script named like a free entry's "
+            "position would hand both matches one recording file, merging them. "
+            "Rename the script or drop it from the plan."
+        )
+
+
 def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
     """The run's grid, validated whole before any cluster exists.
 
-    A pipe in a break entry or a model name, an unknown model, a duplicate break entry, a
-    missing or malformed break script, a hosted side without its flag: all refused here,
-    because a run that cannot start never leaves a cluster standing. The error types are
+    A pipe in a break entry or a model name, an unknown model, a duplicate break entry, two
+    entries composing one label, a missing or malformed break script, a hosted side without its
+    flag: all refused here, because a run that cannot start never leaves a cluster standing. The error types are
     deliberate: plan content is a `ValueError` naming the file's entry or key; the command's
     own gates are a `SystemExit` naming the flag or the plan key, the same shape `cmd_match`
     uses.
@@ -754,6 +767,7 @@ def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
                 prompt_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
             )
         )
+    _refuse_colliding_labels(entries)
     return entries
 
 
