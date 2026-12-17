@@ -393,7 +393,7 @@ def test_an_accepted_break_round_trips_through_the_run_ledger(tmp_path: Path) ->
     led = RunLedger(tmp_path / "state.db")
     try:
         led.save_accepted_break(key, payload)
-        assert led.accepted_break(key) == payload
+        assert led.accepted_break(key) == {"schema": 1, "break": payload}
         assert led.accepted_break("free|another-model") is None
 
         replacement: dict[str, Any] = {
@@ -402,7 +402,22 @@ def test_an_accepted_break_round_trips_through_the_run_ledger(tmp_path: Path) ->
             "validation": {"passed": True, "rules": {}, "repeats": False},
         }
         led.save_accepted_break(key, replacement)
-        assert led.accepted_break(key) == replacement
+        assert led.accepted_break(key) == {"schema": 1, "break": replacement}
+    finally:
+        led.close()
+
+
+def test_an_accepted_break_is_stamped_with_its_schema(tmp_path: Path) -> None:
+    """The stored document is versioned (issue #42 review): a resumed run rebuilds only a
+    payload whose schema it knows, so a stale row fails closed instead of poisoning a replay."""
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        payload: dict[str, Any] = {"diff": [], "alert": "an alert", "validation": {"passed": True}}
+        led.save_accepted_break(break_key("free-0", "qwen4-35b"), payload)
+        document = led.accepted_break(break_key("free-0", "qwen4-35b"))
+        assert document is not None
+        assert document["schema"] == 1
+        assert document["break"] == payload
     finally:
         led.close()
 
