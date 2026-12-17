@@ -1,5 +1,6 @@
 """The CLI surface without a cluster: parsing, defaults and the probe-breaker refusals."""
 
+import hashlib
 import socket
 import subprocess
 import time
@@ -1388,6 +1389,7 @@ def test_a_done_invention_with_no_payload_invents_again(monkeypatch: pytest.Monk
     plan_path = _write_run_plan(tmp_path, breaks=["free"])
     seeded = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     seeded.mark_done(break_key("free-0", cli.LOCAL_MODEL), "a-recording-that-is-gone.jsonl")
+    seeded.store_plan_hash(hashlib.sha256(plan_path.read_bytes()).hexdigest())
     seeded.close()
 
     invented: list[dict[str, object]] = []
@@ -1678,3 +1680,33 @@ def test_a_plan_edited_mid_run_is_refused_naming_the_run(
     assert "has changed" in err
     assert "overnight-1" in err, "the error names the run whose plan changed"
     assert len(calls) == after_first, "a refused resume plays no match and builds no cluster"
+
+
+def test_a_run_from_before_the_guard_refuses_a_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ledger paused under the pre-fix version holds match rows but no plan hash: the plan it
+    started with is unknowable, so a resume is refused instead of adopting the current file
+    blindly (issue #71)."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    plan_path = _write_run_plan(tmp_path, breaks=["free"])
+    legacy = RunLedger(tmp_path / ".runs" / "overnight-0" / "state.db")
+    legacy.mark_interrupted(match_key("free-0", cli.LOCAL_MODEL, cli.LOCAL_MODEL))
+    legacy.close()
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    assert cli.main(["run", "--plan", str(plan_path), "--run-id", "overnight-0"]) == 1
+    err = capsys.readouterr().err
+    assert "overnight-0" in err, "the error names the run whose plan cannot be verified"
+    assert "cannot be verified" in err
+    assert calls == [], "a refused resume never builds a cluster"

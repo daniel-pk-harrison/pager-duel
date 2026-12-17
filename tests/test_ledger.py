@@ -490,3 +490,26 @@ def test_the_invention_status_reuses_the_match_marks(tmp_path: Path) -> None:
         assert led.recording_of(key) is None
     finally:
         led.close()
+
+
+def test_the_plan_hash_round_trips_and_the_first_store_wins(tmp_path: Path) -> None:
+    """A run's identity is the plan it started with: a later store never rewrites it (issue #71)."""
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        assert led.plan_hash() is None
+        assert not led.started()
+        led.store_plan_hash("a" * 64)
+        led.store_plan_hash("b" * 64)
+        assert led.plan_hash() == "a" * 64
+    finally:
+        led.close()
+
+
+def test_a_run_counts_as_started_once_anything_is_marked(tmp_path: Path) -> None:
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        assert not led.started()
+        led.mark_done("free|m-one|m-two", "recordings/run/m-one.json")
+        assert led.started()
+    finally:
+        led.close()

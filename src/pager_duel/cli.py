@@ -1086,12 +1086,21 @@ def _valid_run_id(args: argparse.Namespace, plan_path: Path) -> str:
 def _guard_plan_identity(run_ledger: RunLedger, run_id: str, plan_path: Path) -> None:
     """A run's free-break labels are positional, so an edited plan remaps the ledger's keys.
 
-    The plan file's hash is stored with the run's first match and checked on every resume: a
-    changed plan is a new run, and a new run needs its own `--run-id` (issue #71).
+    The plan file's hash is stored when the run starts — before its first match — and checked
+    on every resume: a changed plan is a new run, and a new run needs its own `--run-id`
+    (issue #71). A ledger that holds marks but no hash predates plan identity: the plan it
+    started with is unknowable, so refusing it fails closed instead of adopting the current
+    file blindly.
     """
     plan_sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     stored = run_ledger.plan_hash()
     if stored is None:
+        if run_ledger.started():
+            raise ValueError(
+                f"The run {run_id!r} started before runs stored their plan's hash, so the plan "
+                "it started with cannot be verified and this resume would adopt the current plan "
+                "file blindly. Start a new run with --run-id, or finish the old one by hand."
+            )
         run_ledger.store_plan_hash(plan_sha)
     elif stored != plan_sha:
         raise ValueError(

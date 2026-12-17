@@ -247,6 +247,13 @@ class RunLedger:
         """
         self._conn.execute("INSERT OR IGNORE INTO plan (id, sha256) VALUES (1, ?)", (sha256,))
 
+    def started(self) -> bool:
+        """Whether the run has marked any match or invention: a run that started has a plan
+        identity to protect, and one that predates plan identity cannot be verified (issue #71)."""
+        if self._conn.execute("SELECT 1 FROM matches LIMIT 1").fetchall():
+            return True
+        return bool(self._conn.execute("SELECT 1 FROM accepted_breaks LIMIT 1").fetchall())
+
     def close(self) -> None:
         """Close the database file; every write is already durable, being on an autocommit connection."""
         self._conn.close()
