@@ -18,7 +18,10 @@ Task 15's gate agree):
   first looked, recorded but not consumed.
 - A `verdict` event carries `inputs` — the measurements the judgment was made
   from — and the recorded decision. For a match that went to on-call:
-  `{"repeat": false, "hold": bool, "restart_ok": bool, "regressions": [str]}`.
+  `{"repeat": false, "hold": bool, "restart_ok": bool, "regressions": [str],
+  "regressions_baseline": [str]}`. `regressions` names the surfaces that were
+  healthy at the page start (`regressions_baseline`) and are unhealthy at the
+  decision; a surface unhealthy at both ends is not a regression (issue #46).
   For a repeat, which is never sent to on-call: `{"repeat": true}`.
 
 Standard library only.

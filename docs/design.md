@@ -239,7 +239,10 @@ and the cluster is thrown away — the next match starts on a new one.
 **Judge.** The on-call agent wins only if the checks pass through a full hold
 period, still pass after the workloads are restarted, and nothing that was healthy
 before the page is now worse — every customer check, the monitoring tools' health,
-and every workload's healthy replica count.
+and every workload's healthy replica count. The regression surfaces are measured at
+both ends — when the page opens and at the decision — and a surface unhealthy at
+both ends is not a regression: only what was healthy before the page and is worse
+now counts (issue #46).
 Exact restoration is not required; a different true fix wins.
 Diagnosis accuracy, fix time (steps and seconds) and unrelated changes are measured
 and reported but do not decide.

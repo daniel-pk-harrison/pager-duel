@@ -179,6 +179,7 @@ async def _play(
     check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
     teardown: Callable[[], None] | None = None,
     keep_cluster: bool = False,
+    regressions: Callable[[], list[str]] | None = None,
 ) -> match.MatchResult:
     if plan.break_name is None:
         raise ValueError("_play plays a scripted match; the free-break tests call play_match directly")
@@ -193,6 +194,7 @@ async def _play(
         teardown=teardown if teardown is not None else (lambda: None),
         breaks_dir=BREAKS,
         keep_cluster=keep_cluster,
+        regressions=regressions,
     )
 
 
@@ -227,7 +229,13 @@ async def test_full_match_records_every_stage(tmp_path: Path) -> None:
     assert break_event["inventory"] == []
     assert break_event["repeats"] is False
     assert all(break_event["validation"]["rules"].values())
-    assert verdict["inputs"] == {"repeat": False, "hold": True, "restart_ok": True, "regressions": []}
+    assert verdict["inputs"] == {
+        "repeat": False,
+        "hold": True,
+        "restart_ok": True,
+        "regressions": [],
+        "regressions_baseline": [],
+    }
 
     # Every steps event carries the model, prompt version, tokens and latency; both sides ran once.
     steps_events = [event for event in events if event["type"] == "steps"]
@@ -846,6 +854,44 @@ async def test_a_won_match_whose_reset_fails_keeps_its_verdict(tmp_path: Path) -
     reset = events[-1]
     assert (reset["type"], reset["phase"]) == ("checks", "reset")
     assert reset["result"]["failed"]
+
+
+@pytest.mark.anyio
+async def test_a_regression_that_predates_the_page_is_not_counted(tmp_path: Path) -> None:
+    """The north star counts only what was healthy before the page and is worse now
+    (issue #46): a surface already unhealthy when the page opened — the grafana case,
+    down before any on-call acted — and still unhealthy at the decision is not a
+    regression, so the hold and the restart still win the match."""
+    client = FakeClient(_healthy())
+    result = await _play(_plan(), client, tmp_path, regressions=lambda: ["monitoring-health"])
+
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+    verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
+    assert verdict["inputs"]["regressions"] == []
+    assert verdict["inputs"]["regressions_baseline"] == ["monitoring-health"]
+
+
+@pytest.mark.anyio
+async def test_a_surface_that_worsens_after_the_page_is_a_regression(tmp_path: Path) -> None:
+    """The comparison's other direction: healthy at the page start, unhealthy at the
+    decision — the regression counts, the win is lost, and the recording holds both
+    measurements so the verdict is auditable."""
+    client = FakeClient(_healthy())
+    calls = {"n": 0}
+
+    def worsening() -> list[str]:
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else ["monitoring-health"]
+
+    result = await _play(_plan(), client, tmp_path, regressions=worsening)
+
+    assert result.verdict is not None
+    assert not result.verdict.won
+    assert "monitoring-health" in result.verdict.why
+    verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
+    assert verdict["inputs"]["regressions"] == ["monitoring-health"]
+    assert verdict["inputs"]["regressions_baseline"] == []
 
 
 def test_load_break_round_trip(tmp_path: Path) -> None:
