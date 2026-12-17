@@ -863,13 +863,13 @@ async def test_a_regression_that_predates_the_page_is_not_counted(tmp_path: Path
     down before any on-call acted — and still unhealthy at the decision is not a
     regression, so the hold and the restart still win the match."""
     client = FakeClient(_healthy())
-    result = await _play(_plan(), client, tmp_path, regressions=lambda: ["monitoring-health"])
+    result = await _play(_plan(), client, tmp_path, regressions=lambda: ["monitoring-health:grafana"])
 
     assert result.verdict is not None
     assert result.verdict.won, result.verdict.why
     verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
     assert verdict["inputs"]["regressions"] == []
-    assert verdict["inputs"]["regressions_baseline"] == ["monitoring-health"]
+    assert verdict["inputs"]["regressions_baseline"] == ["monitoring-health:grafana"]
 
 
 @pytest.mark.anyio
@@ -882,15 +882,15 @@ async def test_a_surface_that_worsens_after_the_page_is_a_regression(tmp_path: P
 
     def worsening() -> list[str]:
         calls["n"] += 1
-        return [] if calls["n"] == 1 else ["monitoring-health"]
+        return [] if calls["n"] == 1 else ["monitoring-health:grafana"]
 
     result = await _play(_plan(), client, tmp_path, regressions=worsening)
 
     assert result.verdict is not None
     assert not result.verdict.won
-    assert "monitoring-health" in result.verdict.why
+    assert "monitoring-health:grafana" in result.verdict.why
     verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
-    assert verdict["inputs"]["regressions"] == ["monitoring-health"]
+    assert verdict["inputs"]["regressions"] == ["monitoring-health:grafana"]
     assert verdict["inputs"]["regressions_baseline"] == []
 
 
@@ -904,15 +904,15 @@ async def test_a_deployment_surface_that_worsens_after_the_page_is_a_regression(
 
     def worsening() -> list[str]:
         calls["n"] += 1
-        return [] if calls["n"] == 1 else ["workload-ready-replicas"]
+        return [] if calls["n"] == 1 else ["workload-ready-replicas:adventure"]
 
     result = await _play(_plan(), client, tmp_path, regressions=worsening)
 
     assert result.verdict is not None
     assert not result.verdict.won
-    assert "workload-ready-replicas" in result.verdict.why
+    assert "workload-ready-replicas:adventure" in result.verdict.why
     verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
-    assert verdict["inputs"]["regressions"] == ["workload-ready-replicas"]
+    assert verdict["inputs"]["regressions"] == ["workload-ready-replicas:adventure"]
     assert verdict["inputs"]["regressions_baseline"] == []
 
 
