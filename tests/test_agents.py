@@ -17,7 +17,7 @@ import pytest
 from mcp.server import Server
 
 from pager_duel.agents import BreakerAgent, OncallAgent
-from pager_duel.models import BudgetExhausted, StepResult, ToolCall, Usage
+from pager_duel.models import BudgetExhausted, ModelCallError, StepResult, ToolCall, Usage
 from pager_duel.tools import make_server
 
 NS = "shop"
@@ -72,6 +72,19 @@ class BudgetStopAdapter:
         if self.received == 1:
             return _answer(calls=(("k8s_get", {"kind": "Deployment", "name": "frontend"}),))
         raise BudgetExhausted("the spend ledger has reached the safety margin")
+
+
+class CallFailAdapter:
+    """A scripted model that fails mid-fix: one tool-calling answer, then the server stops answering."""
+
+    def __init__(self) -> None:
+        self.received = 0
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[Any], *, model: str | None = None) -> StepResult:
+        self.received += 1
+        if self.received == 1:
+            return _answer(calls=(("k8s_get", {"kind": "Deployment", "name": "frontend"}),))
+        raise ModelCallError("every hosted key failed; the run stops with an error, never a silent skip")
 
 
 class FakeClock:
@@ -256,6 +269,18 @@ async def test_budget_exhaustion_ends_the_side_with_the_steps_so_far_recorded() 
     assert len(result.steps) == 1
     assert len(result.steps[0].tool_outcomes) == 1, "the step the tool round finished before the budget ran out is kept"
     assert adapter.received == 2, "the refused call never reached a second tool round"
+
+
+@pytest.mark.anyio
+async def test_a_mid_loop_call_error_surfaces_bare() -> None:
+    """Issue #91: a model-call error escaping a node arrives wrapped in the graph's task groups;
+    the loop boundary raises it bare — the clean error the CLI already catches — not a traceback
+    of groups. The identity-error twin of this fix is issue #87."""
+    adapter = CallFailAdapter()
+    agent = BreakerAgent(adapter, _breaker_server(), fingerprints_seen=[], max_steps=10)
+    with pytest.raises(ModelCallError) as caught:
+        await agent.run()
+    assert str(caught.value) == "every hosted key failed; the run stops with an error, never a silent skip"
 
 
 @pytest.mark.anyio

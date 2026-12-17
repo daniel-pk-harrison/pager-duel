@@ -37,7 +37,16 @@ from mcp import Client
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent
 
-from pager_duel.models import BudgetExhausted, ModelAdapter, ModelIdentityError, StepResult, ToolCall, ToolSpec, Usage
+from pager_duel.models import (
+    BudgetExhausted,
+    ModelAdapter,
+    ModelCallError,
+    ModelIdentityError,
+    StepResult,
+    ToolCall,
+    ToolSpec,
+    Usage,
+)
 
 type StoppedBy = Literal["done", "step-limit", "time-limit", "refusal", "budget"]
 
@@ -189,6 +198,21 @@ def _identity_in(error: BaseException) -> ModelIdentityError | None:
     return None
 
 
+def _call_error_in(error: BaseException) -> ModelCallError | None:
+    """The `ModelCallError` inside an exception group, at any depth, or `None`: the task groups
+    around the graph and the MCP client bury it too, and the match must stop with its bare
+    message (issue #91 — the `ModelIdentityError` twin of this helper is issue #87)."""
+    if isinstance(error, ModelCallError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        group = cast("BaseExceptionGroup[BaseException]", error)
+        for sub in group.exceptions:
+            found = _call_error_in(sub)
+            if found is not None:
+                return found
+    return None
+
+
 class _Loop:
     """The shared loop both agents are: one LangGraph graph, built per run over one in-process MCP client."""
 
@@ -218,12 +242,16 @@ class _Loop:
             final = await self._run_graph()
         except ExceptionGroup as group:
             # The graph runs its nodes in a task group and the MCP client's exit stack adds
-            # another, so an identity error surfaces inside groups. It must reach play_match
+            # another, so model errors surface inside groups. They must reach play_match
             # bare: the match stops with the error's message, never a traceback of groups
-            # (issue #87). Any other group is re-raised as it was raised.
+            # (issue #87 for the identity error, issue #91 for call errors). Identity is
+            # checked first; any other group is re-raised as it was raised.
             identity = _identity_in(group)
             if identity is not None:
                 raise identity from None
+            call = _call_error_in(group)
+            if call is not None:
+                raise call from None
             raise
         stopped = final["stopped_by"]
         if stopped is None:
