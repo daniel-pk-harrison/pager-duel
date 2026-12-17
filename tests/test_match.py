@@ -188,6 +188,7 @@ async def _play(
     teardown: Callable[[], None] | None = None,
     keep_cluster: bool = False,
     regressions: Callable[[], list[str]] | None = None,
+    recording: Path | None = None,
 ) -> match.MatchResult:
     if plan.break_name is None:
         raise ValueError("_play plays a scripted match; the free-break tests call play_match directly")
@@ -196,6 +197,7 @@ async def _play(
         plan,
         agent_factory=agent_factory if agent_factory is not None else _factory(client, changes),
         recorder_dir=tmp_path,
+        recording=recording,
         kubeconfig=KUBECONFIG,
         client_factory=lambda: (client, client),
         check_runner=check_runner if check_runner is not None else _fake_rounds(client),
@@ -265,6 +267,24 @@ async def test_full_match_records_every_stage(tmp_path: Path) -> None:
         assert leak not in alert
     # The factory handed the on-call agent the very alert the recording holds; the breaker got none.
     assert alerts == [("breaker", ""), ("oncall", alert)]
+
+
+@pytest.mark.anyio
+async def test_an_explicit_recording_name_is_written_to_not_composed(tmp_path: Path) -> None:
+    """The run command composes every recording name and checks it exists before the cluster
+    rises; play_match writes to the name it is given instead of composing its own, so the two
+    can never disagree (issue #72)."""
+    client = FakeClient(_healthy())
+    given = tmp_path / "20261217T120000Z-standin-wrong-port-fake-oncall.jsonl"
+    result = await _play(
+        _plan(),
+        client,
+        tmp_path,
+        recording=given,
+        agent_factory=_factory(client, match.load_break("standin-wrong-port", BREAKS)),
+    )
+    assert result.recording_path == given
+    assert given.is_file(), "the match's events land in the name the caller composed"
 
 
 @pytest.mark.anyio

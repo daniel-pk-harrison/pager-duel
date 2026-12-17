@@ -1520,7 +1520,7 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
 
     async def fake_play(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
         scripted.append((plan, kwargs))
-        return _match_result(Path("composed.jsonl"))
+        return _match_result(cast("Path", kwargs["recording"]))
 
     monkeypatch.setattr(cli.match, "play_match", fake_play)
 
@@ -1532,13 +1532,19 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
     assert all(kwargs["recorder_dir"] == tmp_path / "recordings" for _, kwargs in scripted), (
         "the scripted recordings land in the plan's recordings directory"
     )
+    recordings = [Path(cast("Path", kwargs["recording"])) for _, kwargs in scripted]
+    assert all(
+        rec.name.endswith(f"-standin-wrong-port-{oncall}.jsonl")
+        for rec, oncall in zip(recordings, (cli.LOCAL_MODEL, "gpt-oss-120b"), strict=True)
+    ), "each scripted match's recording is <stamp>-<label>-<oncall>.jsonl, the name the run composed and checked"
+    assert len(set(recordings)) == 2, "the two on-call matches never share one recording file"
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
-        for oncall in (cli.LOCAL_MODEL, "gpt-oss-120b"):
+        for oncall, rec in zip((cli.LOCAL_MODEL, "gpt-oss-120b"), recordings, strict=True):
             key = match_key("standin-wrong-port", "scripted", oncall)
             assert ledger.status(key) == "done"
-            assert ledger.recording_of(key) == "composed.jsonl"
+            assert ledger.recording_of(key) == str(rec)
     finally:
         ledger.close()
 
@@ -1581,6 +1587,36 @@ def test_a_duplicate_break_entry_is_refused_before_the_cluster(
     assert cli.main(["run", "--plan", str(plan_path)]) == 1
     assert "duplicate" in capsys.readouterr().err
     assert calls == []
+
+
+def test_a_script_named_like_a_free_entry_is_refused_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A break script named `free-0` composes the same recording names as free entry 0: the two
+    matches would append into one file. The plan is refused whole, before any cluster exists."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    (tmp_path / "free-0.json").write_text("{}", encoding="utf-8")
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    async def fake_play(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+    monkeypatch.setattr(cli.match, "play_match", fake_play)
+    plan_path = _write_run_plan(tmp_path, breaks=["free", "free-0"])
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    err = capsys.readouterr().err
+    assert "free-0" in err
+    assert "one recording file" in err
+    assert calls == [], "a plan whose names collide never builds a cluster"
 
 
 def test_a_cap_usd_of_zero_is_refused_naming_the_plan_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1639,6 +1675,25 @@ def test_an_existing_recording_name_stops_the_run_before_the_cluster(
     assert "already exists" in err
     assert "20261217T120000Z-free-0.jsonl" in err
     assert calls == [], "a run that would merge two recordings never builds a cluster"
+
+
+def test_an_existing_scripted_recording_name_stops_the_run_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A scripted entry's composed name is checked before the cluster too: since issue #72 it is
+    the very name the match writes, so a file on disk under it would merge two matches."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    monkeypatch.setattr(cli, "datetime", _FixedDatetime)
+    plan_path = _write_run_plan(tmp_path, breaks=["standin-wrong-port"])
+    name = f"20261217T120000Z-standin-wrong-port-{cli.LOCAL_MODEL}.jsonl"
+    (tmp_path / "recordings" / name).write_text("", encoding="utf-8")
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    err = capsys.readouterr().err
+    assert "already exists" in err
+    assert name in err
+    assert calls == [], "a scripted entry whose recording exists never builds a cluster"
 
 
 def test_a_plan_edited_mid_run_is_refused_naming_the_run(
