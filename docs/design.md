@@ -512,6 +512,13 @@ Recordings do not count toward pull request size, and milestone files point at t
 - A run can be stopped and resumed at any time: completed matches are skipped,
   an interrupted match is replayed from scratch (matches are independent, and a
   half-validated break is not trusted).
+- A free break is invented by one breaker model and validated once; every on-call
+  model then faces a replay of that accepted break on a fresh healthy shop. The
+  replay never re-validates — the invention's verdict is the single source — but it
+  confirms the break went live before the page: one no-action window after the
+  apply, ending on a failing round that shares a check with the invention's
+  no-action run. A break that never shows is no match: the rounds are recorded and
+  nobody is paged (issue #67).
 - The pilot is 20 breaks split as evenly as possible between breaker models, each
   faced by every on-call model. Its results decide the final run's size, which is
   written down — size, prompts, limits, scoring rules, planned comparisons — and
