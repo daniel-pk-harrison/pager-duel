@@ -760,9 +760,10 @@ def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
 def _run_recordings(entries: Sequence[_Entry], recordings_dir: Path, stamp: str) -> list[_EntryRecordings]:
     """Every recording name of the run, composed from one stamp so the names cannot collide.
 
-    The invention is `<stamp>-<label>.jsonl`; each replay `<stamp>-<label>-<oncall>.jsonl`,
-    so two on-call models never share a file; a scripted match's pre-name follows the shape
-    `play_match` composes for itself.
+    The invention is `<stamp>-<label>.jsonl`; each replay and each scripted match's recording is
+    `<stamp>-<label>-<oncall>.jsonl`, so two on-call models never share a file. A scripted
+    match's name is the one `play_match` writes: the run composes it and hands it over, so the
+    name checked before the cluster is the name recorded (issue #72).
     """
     per_entry: list[_EntryRecordings] = []
     for entry in entries:
@@ -778,7 +779,9 @@ def _run_recordings(entries: Sequence[_Entry], recordings_dir: Path, stamp: str)
         else:
             per_entry.append(
                 _EntryRecordings(
-                    per_oncall=[recordings_dir / f"{stamp}-{entry.label}.jsonl"],
+                    per_oncall=[
+                        recordings_dir / f"{stamp}-{entry.label}-{spec.name}.jsonl" for spec in entry.oncall_specs
+                    ],
                 )
             )
     return per_entry
@@ -993,7 +996,7 @@ def _get_invention(ctx: _RunContext, entry: _Entry, invention_recording: Path) -
     return invented, "play"
 
 
-def _run_scripted_match(entry: _Entry, ctx: _RunContext, spec: ModelSpec) -> str:
+def _run_scripted_match(entry: _Entry, ctx: _RunContext, spec: ModelSpec, recording: Path) -> str:
     """One scripted match: the break script applied as the breaker side, played for one on-call model."""
     plan = _match_plan(entry, spec.name, ctx)
 
@@ -1009,6 +1012,7 @@ def _run_scripted_match(entry: _Entry, ctx: _RunContext, spec: ModelSpec) -> str
             played,
             agent_factory=agent_factory,
             recorder_dir=ctx.run_plan.recordings_dir,
+            recording=recording,
             kubeconfig=ctx.kubeconfig,
             client_factory=lambda: (env.admin, env.agent),
             check_runner=env.check_runner,
@@ -1052,8 +1056,8 @@ def _run_entry(entry: _Entry, ctx: _RunContext, recordings: _EntryRecordings) ->
     """One grid entry: a free break invented once and replayed for every on-call model, or a
     script played once per on-call model. Returns "next", "pause" or "stop"."""
     if not entry.free:
-        for spec in entry.oncall_specs:
-            outcome = _run_scripted_match(entry, ctx, spec)
+        for position, spec in enumerate(entry.oncall_specs):
+            outcome = _run_scripted_match(entry, ctx, spec, recordings.per_oncall[position])
             if outcome != "next":
                 return outcome
         return "next"

@@ -1520,7 +1520,7 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
 
     async def fake_play(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
         scripted.append((plan, kwargs))
-        return _match_result(Path("composed.jsonl"))
+        return _match_result(cast("Path", kwargs["recording"]))
 
     monkeypatch.setattr(cli.match, "play_match", fake_play)
 
@@ -1532,13 +1532,19 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
     assert all(kwargs["recorder_dir"] == tmp_path / "recordings" for _, kwargs in scripted), (
         "the scripted recordings land in the plan's recordings directory"
     )
+    recordings = [Path(cast("Path", kwargs["recording"])) for _, kwargs in scripted]
+    assert all(
+        rec.name.endswith(f"-standin-wrong-port-{oncall}.jsonl")
+        for rec, oncall in zip(recordings, (cli.LOCAL_MODEL, "gpt-oss-120b"), strict=True)
+    ), "each scripted match's recording is <stamp>-<label>-<oncall>.jsonl, the name the run composed and checked"
+    assert len(set(recordings)) == 2, "the two on-call matches never share one recording file"
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
-        for oncall in (cli.LOCAL_MODEL, "gpt-oss-120b"):
+        for oncall, rec in zip((cli.LOCAL_MODEL, "gpt-oss-120b"), recordings, strict=True):
             key = match_key("standin-wrong-port", "scripted", oncall)
             assert ledger.status(key) == "done"
-            assert ledger.recording_of(key) == "composed.jsonl"
+            assert ledger.recording_of(key) == str(rec)
     finally:
         ledger.close()
 

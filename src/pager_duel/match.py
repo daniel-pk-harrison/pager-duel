@@ -570,6 +570,7 @@ async def play_match(
     agent_factory: AgentFactory,
     recorder_dir: Path,
     kubeconfig: Path,
+    recording: Path | None = None,
     regressions: Callable[[], list[str]] | None = None,
     monitoring: MonitoringReader | None = None,
     keep_cluster: bool = False,
@@ -582,9 +583,13 @@ async def play_match(
 
     The cluster comes down in a `finally` unless `keep_cluster` — every exit, malformed inputs included.
     `client_factory`, `check_runner` and `teardown` are the seams tests inject fakes through.
+    `recording` is a composed name the caller has already checked for existence (the run command
+    composes every name before any cluster rises); left `None`, the name is composed from the
+    play-time stamp, as it always was for a single match.
     """
     break_label = "free" if plan.break_name is None else plan.break_name
-    recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{break_label}.jsonl"
+    if recording is None:
+        recording = recorder_dir / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{break_label}.jsonl"
     try:
         # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
         _load_break_if_scripted(plan, breaks_dir)
