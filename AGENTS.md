@@ -17,12 +17,13 @@ Every session starts the same way, the first one included:
 
 ## Working unattended
 
+- The owner may write to you in the session. What they say outranks this file and the stop hook's question. The other gates still apply. Asked to pause, finish what they named, update the ledger and end the turn. Start again when they say so.
 - Never ask and never wait for a person. Where the north star is silent, decide, write the decision and its reason in the design doc or the pull request, and carry on.
 - When the same problem survives three different attempts, or needs money, an account or a permission, open an issue saying what was tried, what happened and what is needed. Then do work that does not depend on it.
-- When that blocks a whole milestone, label the issue `parked` and title it `M<n>: <what is needed>`. The session may end only when every milestone is finished or parked.
+- When that blocks a whole milestone, label the issue `parked` and title it `M<n>: <what is needed>`. The session may end only when every milestone is finished or parked. A turn may also end when the owner asks you to pause.
 - A refused command stays refused. Read the reason and take the way it names. Never reword it, wrap it or hide it in a script.
 - Delete tracked files with `git rm`. Put scratch files in `/tmp/pager-duel/` and delete them one full path at a time. Move any other unwanted file there.
-- Stop every server and cluster you started when you are done with it. Start anything long in the background as `timeout <seconds> <command>`: you can end a turn to wait for that, but not for a server.
+- Stop every server and cluster you started when you are done with it. Start anything long in the background as `timeout <seconds> <command>`: you can end a turn to wait for that, but not for a server. If the stop hook asks why you stopped while such a job runs, say so in one line without calling a tool.
 
 ## One task, one pull request
 

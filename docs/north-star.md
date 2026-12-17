@@ -193,7 +193,7 @@ Instructions tell the builder what to do. Gates make sure it happened.
 
 | When | What it checks |
 |---|---|
-| While the builder works (Claude Code hooks) | Blocks edits to protected gate files, skipped git hooks, commits to `main`, and cluster commands aimed anywhere but this project's own cluster. Blocks the tool that asks a person questions. Sends the builder back to work if it stops while unfinished work is neither done nor parked in an issue |
+| While the builder works (Claude Code hooks) | Blocks edits to protected gate files, skipped git hooks, commits to `main`, and cluster commands aimed anywhere but this project's own cluster. Blocks the tool that asks a person questions. Asks the builder why, once, if it stops while unfinished work is neither done nor parked in an issue |
 | On commit (git hooks) | Formatting, lint, secrets, commit message format and credit line |
 | On push (git hooks) | Types, and the tests that cover the change |
 | On every pull request (CI) | Formatting, lint, types, all tests, dependency and workflow security, the website build, pull request size, the review record, and that protected gate files are unchanged |
@@ -271,6 +271,7 @@ Never work around a refused command or a failing gate.
 
 - Supplies the API keys for the hosted models, before the builder starts. `AGENTS.md` says where they are. The builder never prints, copies or commits them.
 - Starts the pilot, the final run, and any test of a local model too big to share the card with the builder.
+- Pauses the builder, with a message in its session.
 - Makes the repo public and turns on the website.
 - Changes this document or loosens a gate.
 

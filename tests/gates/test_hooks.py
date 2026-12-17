@@ -176,12 +176,35 @@ def test_the_wrong_model_does_no_work(root: Path) -> None:
         ({1, 2, 4}, {3, 5}, [], True),
         ({1, 2, 3, 4, 5}, set[int](), [], True),
         (set[int](), set[int](), [{"type": "subagent"}], True),
-        (set[int](), set[int](), [{"type": "shell", "command": "timeout 900 uv run pytest tests/cluster"}], True),
+        (set[int](), set[int](), [{"type": "shell", "command": "timeout 900 uv run pytest tests/cluster"}], False),
         (set[int](), set[int](), [{"type": "shell", "command": "kubectl port-forward svc/shop 8080"}], False),
     ],
 )
-def test_stopping(
+def test_stopping_without_being_asked_why(
     keep_going: ModuleType, finished: set[int], parked: set[int], jobs: list[dict[str, str]], may_stop: bool
 ) -> None:
     reason = keep_going.decide({"background_tasks": jobs}, finished, parked)
     assert (reason is None) is may_stop
+
+
+def test_the_question_says_how_to_pause_and_how_to_carry_on(keep_going: ModuleType) -> None:
+    reason = keep_going.decide({}, set[int](), set[int]())
+    assert "owner asked you to pause" in reason
+    assert "carry on by calling a tool now" in reason
+
+
+@pytest.mark.parametrize(
+    ("jobs", "offered"),
+    [([], False), ([{"type": "shell", "command": "PORT=1 timeout 900 uv run pytest"}], True)],
+)
+def test_waiting_is_an_answer_only_while_a_job_runs(
+    keep_going: ModuleType, jobs: list[dict[str, str]], offered: bool
+) -> None:
+    reason = keep_going.decide({"background_tasks": jobs}, set[int](), set[int]())
+    assert ("waiting for a background job" in reason) is offered
+    assert ("Nothing is running that would wake you" in reason) is not offered
+
+
+def test_the_builder_is_asked_only_once(root: Path) -> None:
+    settings = json.loads((root / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert settings["env"]["CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"] == "1"
