@@ -714,8 +714,13 @@ class _EntryRecordings:
 
 
 def _refuse_duplicate_breaks(breaks: list[str]) -> None:
-    """A repeated break entry would share one ledger key with its twin and be silently skipped."""
-    if len(set(breaks)) != len(breaks):
+    """A repeated break entry would share one ledger key with its twin and be silently skipped.
+
+    `free` repeats are exempt: a free entry's label is composed from its position (`free-0`,
+    `free-1`, ...), so no two free entries ever share a ledger key.
+    """
+    named = [entry for entry in breaks if entry != "free"]
+    if len(set(named)) != len(named):
         raise ValueError(
             "The plan file's breaks list has a duplicate entry: every entry needs its own ledger "
             "key, and a repeat would silently skip the second match."

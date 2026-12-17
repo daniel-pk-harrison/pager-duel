@@ -1811,6 +1811,54 @@ def test_a_duplicate_break_entry_is_refused_before_the_cluster(
     assert calls == []
 
 
+def test_a_repeated_free_entry_plays_again_under_its_own_label(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The pilot plan declares its 20 breaks by repeating `free`: a free entry's label is
+    composed from its position, so a repeat never shares a ledger key, and the breaker cycles
+    across the plan's breaker models."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    plan_path = _write_run_plan(
+        tmp_path, breaks=["free", "free"], breaker_models=[cli.LOCAL_MODEL, cli.SECOND_LOCAL_MODEL]
+    )
+    invented: list[match.MatchPlan] = []
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        invented.append(plan)
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    args = ["run", "--plan", str(plan_path), "--model-url", "http://127.0.0.1:9999"]
+    assert cli.main(args) == 0, "a repeated free entry is not a duplicate entry"
+    assert [plan.breaker_model for plan in invented] == [cli.LOCAL_MODEL, cli.SECOND_LOCAL_MODEL], (
+        "the breakers cycle by entry position"
+    )
+
+    ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "done"
+        assert ledger.status(break_key("free-1", cli.SECOND_LOCAL_MODEL)) == "done"
+    finally:
+        ledger.close()
+
+
+def test_a_repeated_scripted_break_is_refused_even_beside_a_repeated_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Letting `free` repeat must not weaken the guard: two entries of one script still share
+    one ledger key, and the whole plan is refused before any cluster exists."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    plan_path = _write_run_plan(tmp_path, breaks=["free", "free", "standin-wrong-port", "standin-wrong-port"])
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    assert "duplicate" in capsys.readouterr().err
+    assert calls == []
+
+
 def test_a_script_named_like_a_free_entry_is_refused_before_the_cluster(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
