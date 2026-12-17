@@ -94,6 +94,22 @@ class MatchResult:
     stopped_by_budget: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Invention:
+    """One free break, invented and validated: what a replay applies and what the page carries."""
+
+    diff: list[Change]
+    alert: str | None  # the page text; None when validation failed
+    validation: Validation
+    # The emitted break event, copied verbatim into every replayed recording so a replay never
+    # re-measures what the referee already measured. None when no break event was emitted:
+    # a budget stop mid-invention, or a warm-up that never passed.
+    event: Event | None
+    repeats: bool
+    recording: Path  # the invention recording
+    stopped_by_budget: bool = False
+
+
 def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
     """One break script as the list of Changes it was written from, pairs unconverted."""
     path = directory / f"{name}.json"
@@ -351,6 +367,203 @@ async def _hold_rounds(world: _World, plan: MatchPlan) -> bool:
     return True
 
 
+def _match_event(plan: MatchPlan, break_label: str) -> Event:
+    """The match event: the plan and the requested model names, fired before any model call."""
+    return {
+        "type": "match",
+        "break": break_label,
+        # The plan's configured names: this event fires before any model call, so the server-answered ones ride the steps events.
+        "requested_breaker_model": plan.breaker_model,
+        "requested_oncall_model": plan.oncall_model,
+        "namespace": plan.namespace,
+        "checks": plan.checks_path.name,
+        "inventory": sorted(plan.inventory),
+        "limits": {
+            "breaker_max_steps": plan.breaker_max_steps,
+            "oncall_max_steps": plan.oncall_max_steps,
+            "wall_clock_s": plan.wall_clock_s,
+            "no_action_s": plan.no_action_s,
+            "warmup_s": plan.warmup_s,
+            "warmup_gap_s": plan.warmup_gap_s,
+            "heal_s": plan.heal_s,
+            "heal_gap_s": plan.heal_gap_s,
+            "hold_rounds": plan.hold_rounds,
+            "hold_gap_s": plan.hold_gap_s,
+        },
+    }
+
+
+def _clients(
+    plan: MatchPlan, kubeconfig: Path, client_factory: Callable[[], tuple[KubeClient, KubeClient]] | None
+) -> tuple[KubeClient, KubeClient]:
+    """The two cluster clients: the injected factory in tests, a fresh token pair in a real run."""
+    if client_factory is not None:
+        return client_factory()
+    # The agent token's lifetime: the plan's own time limits — both sides, the no-action
+    # run and the replay's window — plus the pinned ten minutes.
+    return build_clients(kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s * 2 + 600))
+
+
+def _unvalidated() -> Validation:
+    """The Validation a match that never reached the referee carries — a budget stop, a warm-up
+    that never passed: failed, with no rules to show."""
+    return Validation(passed=False, rules={}, repeats=False)
+
+
+async def _healthy_start(world: _World, plan: MatchPlan) -> RoundResult:
+    """Step 1: a fresh install needs warm-up — the shop's own live tests poll up to 600 s for the
+    first clean round — so the start polls until a full round passes or the budget runs out,
+    recording every failed attempt. The deciding round is returned; a failed one means no match.
+    """
+    healthy = world.check()
+    attempts = 0
+    deadline = time.monotonic() + plan.warmup_s
+    while healthy.failed and time.monotonic() < deadline:
+        attempts += 1
+        world.emit({"type": "checks", "phase": "warmup", "round": attempts, "result": _round_result(healthy)})
+        await asyncio.sleep(plan.warmup_gap_s)
+        healthy = world.check()
+    world.emit({"type": "health", "passed": not healthy.failed, "result": _round_result(healthy)})
+    return healthy
+
+
+@dataclass(slots=True)
+class _Break:
+    """Steps 2–3's outcome: the measured break, the referee's verdict on it, and the emitted event."""
+
+    diff: list[Change]
+    validation: Validation
+    alert: str | None  # the page text; None when validation failed
+    repeats: bool
+    event: Event
+
+
+async def _break_and_validate(
+    world: _World,
+    plan: MatchPlan,
+    *,
+    break_label: str,
+    agent_factory: AgentFactory,
+    monitoring: MonitoringReader | None,
+) -> _Break | None:
+    """Steps 2–3: the breaker plays against the agent client, the referee measures the net diff
+    and validates it; the break event is emitted with its validation verdict, and the alert only
+    when validation passed — a rejected break pages nobody.
+
+    Returns None when the breaker ran out of budget mid-match: the steps that happened are
+    already recorded and the spend is committed by the adapter; there is no break, no page and
+    no verdict, and the caller ends the match on the stop.
+    """
+    before = capture(world.admin, plan.namespace)
+    breaker = await agent_factory(
+        "breaker", plan.breaker_model, _server(plan, "breaker", world.agent, monitoring), ""
+    ).run()
+    world.emit(steps_event("breaker", breaker))
+    if breaker.stopped_by == "budget":
+        return None
+    diff = net_diff(before, capture(world.admin, plan.namespace))
+    checks_after = world.round("after-break")
+    await asyncio.sleep(plan.no_action_s)
+    no_action = world.round("no-action")
+
+    # The repair proof, then the replay, which leaves the break live for the page.
+    await world.undo(diff)
+    repair = await world.settled_round("repair")
+    apply_diff(world.admin, plan.namespace, diff)
+    # The owner's decision (#37): the replay keeps checking until a failing round shares a
+    # check with the no-action run's failures or the window runs out; the deciding round is
+    # the one the break event records.
+    replay = await world.manifested_round(
+        "replay", plan.no_action_s, plan.heal_gap_s, share_with=frozenset(no_action.failed)
+    )
+    # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
+    repeats = bool(plan.fingerprints_seen) and is_repeat(fingerprint_set(diff), [plan.fingerprints_seen])
+    validation = validate_break(diff, no_action, replay, repair, plan.inventory, repeats)
+    # The owner's decision (#37): the alert is built from that last no-action round and kept
+    # with the break, so every on-call model gets the same alert; a rejected break pages
+    # nobody, so it carries no alert.
+    alert = _alert(no_action) if validation.passed else None
+    event: Event = {
+        "type": "break",
+        "break": break_label,
+        "diff": diff,
+        "checks_after": _round_result(checks_after),
+        "no_action_run": _round_result(no_action),
+        "replay": _round_result(replay),
+        "repair_check": _round_result(repair),
+        "inventory": sorted(plan.inventory),
+        "repeats": repeats,
+        "validation": {"passed": validation.passed, "rules": validation.rules},
+    }
+    if validation.passed:
+        event["alert"] = alert
+    world.emit(event)
+    return _Break(diff=diff, validation=validation, alert=alert, repeats=repeats, event=event)
+
+
+async def _page_and_judge(
+    world: _World,
+    plan: MatchPlan,
+    *,
+    diff: list[Change],
+    alert: str,
+    validation: Validation,
+    recording: Path,
+    regressions: Callable[[], list[str]] | None,
+    agent_factory: AgentFactory,
+    monitoring: MonitoringReader | None,
+) -> MatchResult:
+    """Steps 5–7: page the on-call side with the alert, judge, reset — the same code every
+    entry point pages with, so a replayed match judges exactly as a played one does.
+    """
+    # The on-call gets what customers see, and nothing about the cause.
+    # The regression baseline is measured here, at the page start: the north star
+    # counts only what was healthy before the page and is worse now (issue #46).
+    baseline = regressions() if regressions is not None else []
+    oncall = await agent_factory(
+        "oncall", plan.oncall_model, _server(plan, "oncall", world.agent, monitoring), alert
+    ).run()
+    world.emit(steps_event("oncall", oncall, alert=alert))
+    if oncall.stopped_by == "budget":
+        # A budget stop is recorded honestly and then stops here: the steps that happened,
+        # the spend the adapter committed, no verdict. The shop is left to the teardown —
+        # a resumed run replays the match from scratch on a new cluster, so nothing here
+        # can double-count spend.
+        return MatchResult(validation, None, recording, True)
+
+    # Judge: the hold, then the restart proof, then the injected regression surfaces.
+    hold = await _hold_rounds(world, plan)
+    world.restart_workloads()
+    await asyncio.sleep(plan.restart_settle_s)
+    restarted = await world.settled_round("post-restart")
+    # A regression is the comparison, not an absolute reading: only a surface that
+    # was healthy at the page start and is unhealthy at the decision counts.
+    measured_now = regressions() if regressions is not None else []
+    measured = [item for item in measured_now if item not in baseline]
+    verdict = judge(hold, not restarted.failed, measured)
+    world.emit(
+        {
+            "type": "verdict",
+            "inputs": {
+                "repeat": False,
+                "hold": hold,
+                "restart_ok": not restarted.failed,
+                "regressions": measured,
+                "regressions_baseline": baseline,
+            },
+            "won": verdict.won,
+            "why": verdict.why,
+        }
+    )
+
+    # Reset: the shop returns to healthy, proven by the customer checks. A reset that
+    # does not heal it is recorded, the verdict already reached is kept, and the teardown
+    # throws the cluster away (issue #37).
+    await world.reset(diff)
+    await world.settled_round("reset")
+    return MatchResult(validation, verdict, recording)
+
+
 async def play_match(
     plan: MatchPlan,
     *,
@@ -376,167 +589,176 @@ async def play_match(
         # Both loads sit inside the try: a malformed script or checks file must still tear the cluster down.
         _load_break_if_scripted(plan, breaks_dir)
         checks = load_checks(plan.checks_path)
-        # The agent token's lifetime: the plan's own time limits — both sides, the no-action
-        # run and the replay's window — plus the pinned ten minutes.
-        admin, agent = (
-            client_factory()
-            if client_factory is not None
-            else build_clients(
-                kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s * 2 + 600)
-            )
-        )
+        admin, agent = _clients(plan, kubeconfig, client_factory)
         world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
-        world.emit(
-            {
-                "type": "match",
-                "break": break_label,
-                # The plan's configured names: this event fires before any model call, so the server-answered ones ride the steps events.
-                "requested_breaker_model": plan.breaker_model,
-                "requested_oncall_model": plan.oncall_model,
-                "namespace": plan.namespace,
-                "checks": plan.checks_path.name,
-                "inventory": sorted(plan.inventory),
-                "limits": {
-                    "breaker_max_steps": plan.breaker_max_steps,
-                    "oncall_max_steps": plan.oncall_max_steps,
-                    "wall_clock_s": plan.wall_clock_s,
-                    "no_action_s": plan.no_action_s,
-                    "warmup_s": plan.warmup_s,
-                    "warmup_gap_s": plan.warmup_gap_s,
-                    "heal_s": plan.heal_s,
-                    "heal_gap_s": plan.heal_gap_s,
-                    "hold_rounds": plan.hold_rounds,
-                    "hold_gap_s": plan.hold_gap_s,
-                },
-            }
-        )
+        world.emit(_match_event(plan, break_label))
 
-        # 1. Healthy start: a fresh install needs warm-up — the shop's own live tests
-        # poll up to 600 s for the first clean round — so the start polls until a full
-        # round passes or the budget runs out, recording every failed attempt. If no
-        # round passes inside the budget, there is no match.
-        healthy = world.check()
-        attempts = 0
-        deadline = time.monotonic() + plan.warmup_s
-        while healthy.failed and time.monotonic() < deadline:
-            attempts += 1
-            world.emit({"type": "checks", "phase": "warmup", "round": attempts, "result": _round_result(healthy)})
-            await asyncio.sleep(plan.warmup_gap_s)
-            healthy = world.check()
-        world.emit({"type": "health", "passed": not healthy.failed, "result": _round_result(healthy)})
+        # 1. Healthy start: a fresh install needs warm-up; if no round passes inside the
+        # budget, there is no match.
+        healthy = await _healthy_start(world, plan)
         if healthy.failed:
             return MatchResult(None, None, recording)
 
-        # 2. Break: the breaker plays against the agent client; the referee measures the net diff.
-        before = capture(admin, plan.namespace)
-        breaker = await agent_factory(
-            "breaker", plan.breaker_model, _server(plan, "breaker", agent, monitoring), ""
-        ).run()
-        world.emit(steps_event("breaker", breaker))
-        if breaker.stopped_by == "budget":
+        # 2–3. Break and validate: the breaker plays, the referee measures and validates.
+        broke = await _break_and_validate(
+            world, plan, break_label=break_label, agent_factory=agent_factory, monitoring=monitoring
+        )
+        if broke is None:
             # The breaker ran out of budget mid-match: the match ends here, honestly recorded —
             # the steps that happened, the spend the adapter committed, the budget marker, and
             # no break, no page and no verdict. The shop is left to the teardown; a resumed run
             # replays the match from scratch on a new cluster, so nothing here can double-count.
             return MatchResult(None, None, recording, True)
-        diff = net_diff(before, capture(admin, plan.namespace))
-        checks_after = world.round("after-break")
-        await asyncio.sleep(plan.no_action_s)
-        no_action = world.round("no-action")
-
-        # 3. Validate: the repair proof, then the replay, which leaves the break live for the page.
-        await world.undo(diff)
-        repair = await world.settled_round("repair")
-        apply_diff(admin, plan.namespace, diff)
-        # The owner's decision (#37): the replay keeps checking until a failing round shares a
-        # check with the no-action run's failures or the window runs out; the deciding round is
-        # the one the break event records.
-        replay = await world.manifested_round(
-            "replay", plan.no_action_s, plan.heal_gap_s, share_with=frozenset(no_action.failed)
-        )
-        # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
-        repeats = bool(plan.fingerprints_seen) and is_repeat(fingerprint_set(diff), [plan.fingerprints_seen])
-        validation = validate_break(diff, no_action, replay, repair, plan.inventory, repeats)
-        # The owner's decision (#37): the alert is built from that last no-action round and kept
-        # with the break, so every on-call model gets the same alert; a rejected break pages
-        # nobody, so it carries no alert.
-        alert = _alert(no_action)
-        break_event: Event = {
-            "type": "break",
-            "break": break_label,
-            "diff": diff,
-            "checks_after": _round_result(checks_after),
-            "no_action_run": _round_result(no_action),
-            "replay": _round_result(replay),
-            "repair_check": _round_result(repair),
-            "inventory": sorted(plan.inventory),
-            "repeats": repeats,
-            "validation": {"passed": validation.passed, "rules": validation.rules},
-        }
-        if validation.passed:
-            break_event["alert"] = alert
-        world.emit(break_event)
-        if not validation.passed:
+        if not broke.validation.passed:
             # The repeat verdict is recorded before the reset so the evidence survives a failed
             # reset round. A reset that does not heal the shop is recorded too (the settled
             # round emits it): the result already reached is kept and the cluster is thrown away
             # by the teardown below; the next match starts on a new one (issue #37).
-            outcome: Verdict | None = Verdict(won=False, why=REPEAT_WHY) if repeats else None
-            if repeats:
+            outcome: Verdict | None = Verdict(won=False, why=REPEAT_WHY) if broke.repeats else None
+            if broke.repeats:
                 world.emit({"type": "verdict", "inputs": {"repeat": True}, "won": False, "why": REPEAT_WHY})
-            await world.reset(diff)
+            await world.reset(broke.diff)
             await world.settled_round("reset")
-            return MatchResult(validation, outcome, recording)
+            return MatchResult(broke.validation, outcome, recording)
 
-        # 5. Page: the on-call gets what customers see, and nothing about the cause.
-        # The regression baseline is measured here, at the page start: the north star
-        # counts only what was healthy before the page and is worse now (issue #46).
-        baseline = regressions() if regressions is not None else []
-        oncall = await agent_factory(
-            "oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring), alert
-        ).run()
-        world.emit(steps_event("oncall", oncall, alert=alert))
-        if oncall.stopped_by == "budget":
-            # A budget stop is recorded honestly and then stops here: the steps that happened,
-            # the spend the adapter committed, no verdict. The shop is left to the teardown —
-            # a resumed run replays the match from scratch on a new cluster, so nothing here
-            # can double-count spend.
-            return MatchResult(validation, None, recording, True)
-
-        # 6. Judge: the hold, then the restart proof, then the injected regression surfaces.
-        hold = await _hold_rounds(world, plan)
-        world.restart_workloads()
-        await asyncio.sleep(plan.restart_settle_s)
-        restarted = await world.settled_round("post-restart")
-        # A regression is the comparison, not an absolute reading: only a surface that
-        # was healthy at the page start and is unhealthy at the decision counts.
-        measured_now = regressions() if regressions is not None else []
-        measured = [item for item in measured_now if item not in baseline]
-        verdict = judge(hold, not restarted.failed, measured)
-        world.emit(
-            {
-                "type": "verdict",
-                "inputs": {
-                    "repeat": False,
-                    "hold": hold,
-                    "restart_ok": not restarted.failed,
-                    "regressions": measured,
-                    "regressions_baseline": baseline,
-                },
-                "won": verdict.won,
-                "why": verdict.why,
-            }
+        # 5–7. Page, judge and reset — a passing validation always carries its alert.
+        return await _page_and_judge(
+            world,
+            plan,
+            diff=broke.diff,
+            alert=cast("str", broke.alert),
+            validation=broke.validation,
+            recording=recording,
+            regressions=regressions,
+            agent_factory=agent_factory,
+            monitoring=monitoring,
         )
-
-        # 7. Reset: the shop returns to healthy, proven by the customer checks. A reset that
-        # does not heal it is recorded, the verdict already reached is kept, and the teardown
-        # throws the cluster away (issue #37).
-        await world.reset(diff)
-        await world.settled_round("reset")
-        return MatchResult(validation, verdict, recording)
     finally:
         if not keep_cluster:
             if teardown is not None:
                 teardown()
             else:
                 cluster.teardown(kubeconfig)
+
+
+async def invent_break(
+    plan: MatchPlan,
+    *,
+    break_label: str,
+    recording: Path,
+    agent_factory: AgentFactory,
+    kubeconfig: Path,
+    monitoring: MonitoringReader | None = None,
+    client_factory: Callable[[], tuple[KubeClient, KubeClient]] | None = None,
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
+    teardown: Callable[[], None] | None = None,
+) -> Invention:
+    """One free break, invented and validated once — the breaker side only (issue #42).
+
+    Runs play_match's steps 1–3 and nothing more: no on-call model ever sees this break here,
+    no verdict is ever emitted, and the cluster comes down in a `finally`. The returned
+    Invention carries what a replay needs — the diff, the one alert every on-call model is
+    paged with, and the emitted break event. A breaker that stops on budget mid-invention
+    returns `stopped_by_budget=True` with no diff and no alert: the spend is already
+    committed by the adapter, and there is nothing to replay.
+    """
+    try:
+        checks = load_checks(plan.checks_path)
+        admin, agent = _clients(plan, kubeconfig, client_factory)
+        world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
+        world.emit(_match_event(plan, break_label))
+
+        healthy = await _healthy_start(world, plan)
+        if healthy.failed:
+            # A shop that never warmed up invented nothing: the same shape as a budget stop's,
+            # minus the stop — no break was ever measured, so validation never ran.
+            return Invention(
+                diff=[], alert=None, validation=_unvalidated(), event=None, repeats=False, recording=recording
+            )
+
+        broke = await _break_and_validate(
+            world, plan, break_label=break_label, agent_factory=agent_factory, monitoring=monitoring
+        )
+        if broke is None:
+            return Invention(
+                diff=[],
+                alert=None,
+                validation=_unvalidated(),
+                event=None,
+                repeats=False,
+                recording=recording,
+                stopped_by_budget=True,
+            )
+        return Invention(
+            diff=broke.diff,
+            alert=broke.alert,
+            validation=broke.validation,
+            event=broke.event,
+            repeats=broke.repeats,
+            recording=recording,
+        )
+    finally:
+        if teardown is not None:
+            teardown()
+        else:
+            cluster.teardown(kubeconfig)
+
+
+async def play_replayed_match(
+    plan: MatchPlan,
+    *,
+    break_label: str,
+    recording: Path,
+    invention: Invention,
+    agent_factory: AgentFactory,
+    kubeconfig: Path,
+    regressions: Callable[[], list[str]] | None = None,
+    monitoring: MonitoringReader | None = None,
+    client_factory: Callable[[], tuple[KubeClient, KubeClient]] | None = None,
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
+    teardown: Callable[[], None] | None = None,
+) -> MatchResult:
+    """The on-call side of an already-accepted break, on a fresh healthy shop (issue #42).
+
+    Warm-up, then the accepted diff applied to the healthy shop — no breaker plays, no script
+    loads, no re-validation: the referee validated once, at invention. The break event is a
+    copy of the invention's, so the replayed recording carries the same diff, rounds, inventory,
+    verdict and alert without re-measuring anything. Steps 5–7 then run exactly as they do in
+    play_match, and the cluster comes down in a `finally`. An invention whose validation failed,
+    or that never produced a break, pages nobody and is refused here.
+    """
+    try:
+        if not invention.validation.passed or invention.event is None or invention.alert is None:
+            raise ValueError(
+                "a replayed match needs an accepted invention: this one's validation failed or no break was validated"
+            )
+        checks = load_checks(plan.checks_path)
+        admin, agent = _clients(plan, kubeconfig, client_factory)
+        world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
+        world.emit(_match_event(plan, break_label))
+
+        healthy = await _healthy_start(world, plan)
+        if healthy.failed:
+            return MatchResult(None, None, recording)
+
+        # The accepted break, applied and recorded as the invention measured it: the copy
+        # satisfies the recording gate without re-running a single measurement.
+        apply_diff(world.admin, plan.namespace, invention.diff)
+        world.emit(dict(invention.event))
+
+        return await _page_and_judge(
+            world,
+            plan,
+            diff=invention.diff,
+            alert=invention.alert,
+            validation=invention.validation,
+            recording=recording,
+            regressions=regressions,
+            agent_factory=agent_factory,
+            monitoring=monitoring,
+        )
+    finally:
+        if teardown is not None:
+            teardown()
+        else:
+            cluster.teardown(kubeconfig)
