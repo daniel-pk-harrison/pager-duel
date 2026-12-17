@@ -47,19 +47,19 @@ def test_export_writes_index_results_and_match_files(tmp_path: Path) -> None:
     assert "index.json" in names
     assert "results.json" in names
     assert "matches/20261217T112039Z-real-proxy-wrong-port.json" in names
-    # eleven match files as of 2026-12-17; the probe recording has no match event
+    # seventeen match files as of 2026-12-17; the probe recording has no match event
     # and must not produce one:
-    assert len(list((tmp_path / "data" / "matches").glob("*.json"))) == 11
+    assert len(list((tmp_path / "data" / "matches").glob("*.json"))) == 17
 
 
 def test_the_index_carries_every_match_newest_first(tmp_path: Path) -> None:
     site.export(Path("recordings"), tmp_path / "data")
     index = json.loads((tmp_path / "data" / "index.json").read_text())
     ids = [m["id"] for m in index["matches"]]
-    # eleven matches as of 2026-12-17; the probe has no match event and is skipped.
+    # seventeen matches as of 2026-12-17; the probe has no match event and is skipped.
     # Outcome counts are deliberately not asserted: they change as matches are
     # added. Task 1's synthetic tests pin the exact classification counts.
-    assert len(ids) == 11
+    assert len(ids) == 17
     assert "probe-qwen4-breaker" not in ids
     assert all(m["outcome"] in {"won", "lost", "refused", "abandoned"} for m in index["matches"])
     ts = [m["ts"] for m in index["matches"]]
@@ -82,7 +82,7 @@ def test_the_results_export_is_version_two_with_a_group_on_every_row(tmp_path: P
     rows = payload["rows"]
     assert rows, "the committed recordings always produce rows"
     for row in rows:
-        assert row["group"] in {"m1", "m2", "m3"}
+        assert row["group"] in {"dev", "m1", "m2", "m3"}
 
 
 def test_the_same_model_pair_in_two_groups_stays_two_rows(tmp_path: Path) -> None:
