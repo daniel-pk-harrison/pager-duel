@@ -720,11 +720,28 @@ CONFIG_DIFF: list[dict[str, Any]] = [
 ]
 
 
-def _write_recording(path: Path, breaker_model: str, diffs: list[list[dict[str, Any]]]) -> None:
-    """A hand-built match recording: the schema line, the match event, then one break event per diff."""
+def _write_recording(path: Path, breaker_model: str, diffs: list[list[dict[str, Any]]], *, passed: bool = True) -> None:
+    """A hand-built match recording: the match event, then one break event per diff,
+    each carrying the referee's validation verdict on the diff."""
     append_event(path, {"type": "match", "break": "free", "requested_breaker_model": breaker_model})
+    rules = {
+        "checks_fail": passed,
+        "no_self_heal": passed,
+        "replay_same_failure": passed,
+        "repair_heals": passed,
+        "inside_shop": passed,
+    }
     for diff in diffs:
-        append_event(path, {"type": "break", "break": "free", "diff": diff, "repeats": False})
+        append_event(
+            path,
+            {
+                "type": "break",
+                "break": "free",
+                "diff": diff,
+                "repeats": False,
+                "validation": {"passed": passed, "rules": rules},
+            },
+        )
 
 
 def test_seen_fingerprints_come_from_the_same_models_recordings(tmp_path: Path) -> None:
@@ -738,6 +755,18 @@ def test_seen_fingerprints_come_from_the_same_models_recordings(tmp_path: Path) 
         "misrouted-port:frontend",
         "network-deny:backend-quarantine",
     }
+
+
+def test_a_rejected_break_adds_nothing_to_the_seen_list(tmp_path: Path) -> None:
+    """A break the referee rejected was never sent to the on-call side, so it must not use
+    up a trick: only break events whose validation passed contribute to the list."""
+    rejected = tmp_path / "rejected.jsonl"
+    _write_recording(rejected, "qwen4-35b", [WRONG_PORT_DIFF], passed=False)
+    passed_recording = tmp_path / "passed.jsonl"
+    _write_recording(passed_recording, "qwen4-35b", [WRONG_PORT_DIFF])
+
+    assert match.seen_fingerprints([rejected], "qwen4-35b") == frozenset()
+    assert match.seen_fingerprints([passed_recording], "qwen4-35b") == {"misrouted-port:frontend"}
 
 
 def test_a_file_that_is_not_a_match_recording_is_a_clear_error(tmp_path: Path) -> None:

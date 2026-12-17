@@ -214,6 +214,16 @@ def test_the_breaker_agent_gets_the_seeded_fingerprints_and_the_plan_limits(
             "type": "break",
             "break": "free",
             "repeats": False,
+            "validation": {
+                "passed": True,
+                "rules": {
+                    "checks_fail": True,
+                    "no_self_heal": True,
+                    "replay_same_failure": True,
+                    "repair_heals": True,
+                    "inside_shop": True,
+                },
+            },
             "diff": [
                 {
                     "op": "update",
