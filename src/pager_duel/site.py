@@ -26,7 +26,16 @@ def export(recordings_dir: Path, out_dir: Path) -> list[Path]:
     Wilson bounds), and one `matches/<id>.json` per recording with its events in file order.
     Returns every written path, sorted."""
     summaries = results.summarize_recordings(recordings_dir)
-    paths = {path.stem: path for path in sorted(recordings_dir.rglob("*.jsonl"))}
+    # Two recordings sharing a file stem would hand one matches/<id>.json two owners;
+    # fail loudly instead of silently picking one.
+    paths: dict[str, Path] = {}
+    for path in sorted(recordings_dir.rglob("*.jsonl")):
+        if path.stem in paths:
+            raise ValueError(
+                f"Two recordings share the file stem {path.stem!r} ({paths[path.stem]} and {path}); "
+                "they would hand one match file two owners. Rename one."
+            )
+        paths[path.stem] = path
     written: list[Path] = []
 
     index = {

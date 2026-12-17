@@ -3,7 +3,42 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from pager_duel import site
+
+
+def _recording(
+    path: Path, ts: str, breaker: str, oncall: str, *, won: bool | None = None, refused: bool = False
+) -> None:
+    """One synthetic recording: schema, match, and either a verdict or a refused break."""
+    events: list[dict[str, object]] = [
+        {"type": "schema", "version": 1, "writer_version": "0.1.0"},
+        {
+            "type": "match",
+            "ts": ts,
+            "break": "x",
+            "requested_breaker_model": breaker,
+            "requested_oncall_model": oncall,
+            "namespace": "shop",
+            "checks": "checks.json",
+            "inventory": [],
+            "limits": {},
+        },
+    ]
+    if won is not None:
+        events.append({"type": "verdict", "ts": ts, "won": won, "why": "test", "inputs": {}})
+    elif refused:
+        events.append(
+            {
+                "type": "break",
+                "ts": ts,
+                "break": "x",
+                "validation": {"passed": False, "rules": {}},
+            }
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
 
 
 def test_export_writes_index_results_and_match_files(tmp_path: Path) -> None:
@@ -50,7 +85,39 @@ def test_a_match_file_round_trips_its_events(tmp_path: Path) -> None:
 
 def test_export_is_deterministic(tmp_path: Path) -> None:
     a, b = tmp_path / "a", tmp_path / "b"
-    site.export(Path("recordings"), a)
-    site.export(Path("recordings"), b)
-    for rel in ("index.json", "results.json"):
-        assert (a / rel).read_bytes() == (b / rel).read_bytes()
+    first = site.export(Path("recordings"), a)
+    second = site.export(Path("recordings"), b)
+    # every written file, not just the two indexes: same recordings, same bytes
+    assert len(first) == len(second)
+    for pa, pb in zip(first, second, strict=True):
+        assert pa.relative_to(a) == pb.relative_to(b)
+        assert pa.read_bytes() == pb.read_bytes()
+
+
+def test_a_decided_row_uses_the_decided_denominator(tmp_path: Path) -> None:
+    # one won and two refused matches for the same pair: attempts 3, decided 1.
+    # A win rate over attempts would be 0.3333; over decided matches it is 1.0.
+    rec = tmp_path / "rec"
+    _recording(rec / "a.jsonl", "2026-01-03T00:00:00Z", "m1", "m2", won=True)
+    _recording(rec / "b.jsonl", "2026-01-02T00:00:00Z", "m1", "m2", refused=True)
+    _recording(rec / "c.jsonl", "2026-01-01T00:00:00Z", "m1", "m2", refused=True)
+    site.export(rec, tmp_path / "data")
+    rows = json.loads((tmp_path / "data" / "results.json").read_text())["rows"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["breaker"], row["oncall"]) == ("m1", "m2")
+    assert row["attempts"] == 3
+    assert row["won"] == 1
+    assert row["refused"] == 2
+    assert row["win_rate"] == 1.0
+    assert row["win_rate_high"] == 1.0
+
+
+def test_duplicate_recording_stems_are_refused(tmp_path: Path) -> None:
+    # two recordings sharing a file stem would hand one matches/<id>.json two
+    # owners: the export must fail loudly, not silently pick one.
+    rec = tmp_path / "rec"
+    _recording(rec / "sub1" / "same.jsonl", "2026-01-01T00:00:00Z", "m1", "m2", won=True)
+    _recording(rec / "sub2" / "same.jsonl", "2026-01-02T00:00:00Z", "m1", "m2", refused=True)
+    with pytest.raises(ValueError, match="same"):
+        site.export(rec, tmp_path / "data")
