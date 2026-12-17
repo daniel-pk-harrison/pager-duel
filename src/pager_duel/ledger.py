@@ -1,5 +1,6 @@
 """The spend ledger and the key ring, a run's state ledger, and the run plan file."""
 
+import json
 import math
 import sqlite3
 from collections.abc import Sequence
@@ -125,6 +126,15 @@ def match_key(break_label: str, breaker_model: str, oncall_model: str) -> str:
     return f"{break_label}|{breaker_model}|{oncall_model}"
 
 
+def break_key(break_label: str, breaker_model: str) -> str:
+    """One invented break's stable identity: the break label and the breaker's model.
+
+    A break is invented once and replayed for every on-call model, so the run ledger keys it
+    apart from any match: `match_key` is this key plus `|<oncall_model>`.
+    """
+    return f"{break_label}|{breaker_model}"
+
+
 class RunLedger:
     """One run's state file: which of its planned matches are pending, done, or interrupted.
 
@@ -140,6 +150,9 @@ class RunLedger:
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS matches "
             "(match_key TEXT PRIMARY KEY, status TEXT NOT NULL, recording TEXT, ts TEXT NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS accepted_breaks (break_key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )
 
     def mark_done(self, match_key: str, recording: str) -> None:
@@ -170,6 +183,26 @@ class RunLedger:
             "SELECT recording FROM matches WHERE match_key = ? AND status = 'done'", (match_key,)
         ).fetchall()
         return str(rows[0][0]) if rows else None
+
+    def save_accepted_break(self, break_key: str, payload: dict[str, Any]) -> None:
+        """Store one accepted break as JSON text, keyed by its `break_key`; a second save overwrites.
+
+        The payload is the accepted break as a resumed run needs it to replay: at minimum the
+        diff, the alert and the validation verdict — enough to rebuild the Invention and the
+        copied break event without inventing again (issue #42).
+        """
+        self._conn.execute(
+            "INSERT INTO accepted_breaks (break_key, payload) VALUES (?, ?) "
+            "ON CONFLICT(break_key) DO UPDATE SET payload = excluded.payload",
+            (break_key, json.dumps(payload)),
+        )
+
+    def accepted_break(self, break_key: str) -> dict[str, Any] | None:
+        """The stored payload for a `break_key`, or `None` when nothing was saved under it."""
+        rows = self._conn.execute("SELECT payload FROM accepted_breaks WHERE break_key = ?", (break_key,)).fetchall()
+        if not rows:
+            return None
+        return cast("dict[str, Any]", json.loads(str(rows[0][0])))
 
     def close(self) -> None:
         """Close the database file; every write is already durable, being on an autocommit connection."""

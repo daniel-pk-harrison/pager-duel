@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +13,7 @@ from pager_duel.ledger import (
     KeyRing,
     RunLedger,
     RunPlan,
+    break_key,
     match_key,
     parse_run_plan,
     read_keys,
@@ -361,3 +363,61 @@ def test_invalid_yaml_errors_naming_the_file(tmp_path: Path) -> None:
         parse_run_plan(path)
 
     assert str(path) in str(excinfo.value)
+
+
+def test_break_key_is_stable_and_joins_into_the_match_key() -> None:
+    """One invented break's identity: the break label and the breaker's model, a prefix of the match key."""
+    assert break_key("disk-full", "qwen4-35b") == "disk-full|qwen4-35b"
+    assert break_key("disk-full", "qwen4-35b") == break_key("disk-full", "qwen4-35b")
+    assert match_key("disk-full", "qwen4-35b", "claude-sonnet-5-5") == (
+        break_key("disk-full", "qwen4-35b") + "|claude-sonnet-5-5"
+    )
+
+
+def test_an_accepted_break_round_trips_through_the_run_ledger(tmp_path: Path) -> None:
+    """The accepted break as JSON text: a payload with a nested diff list and a real alert
+    comes back unchanged, an unknown key is None, and a second save overwrites the first."""
+    key = break_key("free", "qwen4-35b")
+    payload = {
+        "diff": [
+            {
+                "op": "update",
+                "kind": "Service",
+                "name": "frontend",
+                "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+            }
+        ],
+        "alert": "The shop is failing customer checks; customers cannot use it.",
+        "validation": {"passed": True, "rules": {"checks_fail": True}, "repeats": False},
+    }
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        led.save_accepted_break(key, payload)
+        assert led.accepted_break(key) == payload
+        assert led.accepted_break("free|another-model") is None
+
+        replacement: dict[str, Any] = {
+            "diff": [],
+            "alert": "another alert",
+            "validation": {"passed": True, "rules": {}, "repeats": False},
+        }
+        led.save_accepted_break(key, replacement)
+        assert led.accepted_break(key) == replacement
+    finally:
+        led.close()
+
+
+def test_the_invention_status_reuses_the_match_marks(tmp_path: Path) -> None:
+    """A break's invention status rides the same mark_done/mark_interrupted/status methods as a match's."""
+    key = break_key("free", "qwen4-35b")
+    led = RunLedger(tmp_path / "state.db")
+    try:
+        assert led.status(key) == "pending"
+        led.mark_done(key, "recordings/run/free-invention.jsonl")
+        assert led.status(key) == "done"
+        assert led.recording_of(key) == "recordings/run/free-invention.jsonl"
+        led.mark_interrupted(key)
+        assert led.status(key) == "interrupted"
+        assert led.recording_of(key) is None
+    finally:
+        led.close()
