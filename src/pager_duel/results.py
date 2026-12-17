@@ -22,6 +22,10 @@ class MatchSummary:
     id: str
     """The recording file's stem."""
 
+    group: str
+    """The immediate parent directory name under the recordings directory; `root` for a
+    file directly inside it."""
+
     ts: str
     break_name: str
     breaker_model: str
@@ -72,7 +76,14 @@ def _refuse_mismatched_models(path: Path, match_event: Event, events: Sequence[E
                 )
 
 
-def summarize_recording(path: Path) -> MatchSummary:
+def group_of(recording: Path, recordings_dir: Path) -> str:
+    """The recording's group: the name of its immediate parent directory under
+    `recordings_dir`; a file directly inside the directory gets `root`."""
+    parent = recording.parent
+    return parent.name if parent != recordings_dir else "root"
+
+
+def summarize_recording(path: Path, recordings_dir: Path) -> MatchSummary:
     """One recording as a MatchSummary. A file with no `match` event is not a match — the probe
     recording proves it — and raises a ValueError naming the path; `summarize_recordings` skips it.
     A recording whose steps name a model other than the one requested for that side is refused the
@@ -85,6 +96,7 @@ def summarize_recording(path: Path) -> MatchSummary:
     steps = sum(len(event.get("steps") or []) for event in events if event.get("type") == "steps")
     return MatchSummary(
         id=path.stem,
+        group=group_of(path, recordings_dir),
         ts=str(match_event.get("ts", "")),
         break_name=str(match_event.get("break", "")),
         breaker_model=str(match_event.get("requested_breaker_model", "")),
@@ -101,18 +113,19 @@ def summarize_recordings(recordings_dir: Path) -> list[MatchSummary]:
     for path in sorted(recordings_dir.rglob("*.jsonl")):
         if not any(event.get("type") == "match" for event in read_events(path)):
             continue
-        summaries.append(summarize_recording(path))
+        summaries.append(summarize_recording(path, recordings_dir))
     return sorted(summaries, key=lambda summary: (summary.ts, summary.id), reverse=True)
 
 
-def grid(summaries: Sequence[MatchSummary]) -> dict[tuple[str, str], dict[str, int]]:
-    """The model grid: one cell per (breaker, on-call) pair. `valid_breaks` counts every
+def grid(summaries: Sequence[MatchSummary]) -> dict[tuple[str, str, str], dict[str, int]]:
+    """The model grid: one cell per (group, breaker, on-call) pair — groups never share a cell,
+    so counts from two groups are never added together. `valid_breaks` counts every
     non-refused summary — a refused break is the only way a match ends without facing the page.
     `won`/`lost` are the on-call's numbers: the referee decides the on-call's win or loss."""
-    cells: dict[tuple[str, str], dict[str, int]] = {}
+    cells: dict[tuple[str, str, str], dict[str, int]] = {}
     for summary in summaries:
         counts = cells.setdefault(
-            (summary.breaker_model, summary.oncall_model),
+            (summary.group, summary.breaker_model, summary.oncall_model),
             {"attempts": 0, "valid_breaks": 0, "won": 0, "lost": 0, "refused": 0, "abandoned": 0},
         )
         counts["attempts"] += 1
@@ -152,14 +165,14 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join([render(headers), *(render(row) for row in rows)])
 
 
-def render_tables(summaries: Sequence[MatchSummary]) -> str:
-    """The CLI's stdout: one match table, then the grid with the on-call win rate over decided
-    matches only, with its 95% Wilson bounds; a pair with nothing decided shows `—`, not 0%."""
+def _group_tables(summaries: Sequence[MatchSummary]) -> str:
+    """One group's matches table, then its grid with the on-call win rate over decided matches
+    only, with its 95% Wilson bounds; a pair with nothing decided shows `—`, not 0%."""
     match_rows = [
         [s.id, s.ts, s.break_name, s.breaker_model, s.oncall_model, s.outcome, str(s.steps)] for s in summaries
     ]
     grid_rows: list[list[str]] = []
-    for (breaker, oncall), counts in sorted(grid(summaries).items()):
+    for (_group, breaker, oncall), counts in sorted(grid(summaries).items()):
         decided = counts["won"] + counts["lost"]
         if decided:
             low, high = wilson(counts["won"], decided)
@@ -197,5 +210,15 @@ def render_tables(summaries: Sequence[MatchSummary]) -> str:
             ],
             grid_rows,
         )
-        + "\n"
     )
+
+
+def render_tables(summaries: Sequence[MatchSummary]) -> str:
+    """The CLI's stdout: one table pair per group — matches, then grid — each preceded by a
+    `group: <name>` header line, groups in alphabetical order, so pilot and final never
+    share a table."""
+    groups: dict[str, list[MatchSummary]] = {}
+    for summary in summaries:
+        groups.setdefault(summary.group, []).append(summary)
+    blocks = [f"group: {group}\n\n" + _group_tables(groups[group]) for group in sorted(groups)]
+    return "\n\n".join(blocks) + "\n" if blocks else ""

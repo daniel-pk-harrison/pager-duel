@@ -8,6 +8,7 @@ function row(
   win_rate_high: number | null,
 ): ResultsRow {
   return {
+    group: "final",
     breaker: "scripted",
     oncall: "claude-sonnet-5-5",
     attempts: 10,

@@ -22,8 +22,9 @@ def _write_json(path: Path, payload: object) -> None:
 
 def export(recordings_dir: Path, out_dir: Path) -> list[Path]:
     """Every committed recording, as the static JSON the site reads: `index.json` (the match
-    list, newest first), `results.json` (the grid rows with the on-call win rate and its 95%
-    Wilson bounds), and one `matches/<id>.json` per recording with its events in file order.
+    list, newest first), `results.json` (version 2: the grid rows with their group, the on-call
+    win rate and its 95% Wilson bounds), and one `matches/<id>.json` per recording with its events
+    in file order.
     Returns every written path, sorted."""
     summaries = results.summarize_recordings(recordings_dir)
     # Two recordings sharing a file stem would hand one matches/<id>.json two owners;
@@ -58,12 +59,13 @@ def export(recordings_dir: Path, out_dir: Path) -> list[Path]:
     written.append(index_path)
 
     rows: list[dict[str, Any]] = []
-    for (breaker, oncall), counts in sorted(results.grid(summaries).items()):
+    for (group, breaker, oncall), counts in sorted(results.grid(summaries).items()):
         decided = counts["won"] + counts["lost"]
         if decided:
             low, high = results.wilson(counts["won"], decided)
             rows.append(
                 {
+                    "group": group,
                     "breaker": breaker,
                     "oncall": oncall,
                     **counts,
@@ -75,6 +77,7 @@ def export(recordings_dir: Path, out_dir: Path) -> list[Path]:
         else:
             rows.append(
                 {
+                    "group": group,
                     "breaker": breaker,
                     "oncall": oncall,
                     **counts,
@@ -83,8 +86,10 @@ def export(recordings_dir: Path, out_dir: Path) -> list[Path]:
                     "win_rate_high": None,
                 }
             )
+    # Version 2 carries the group on every row; the site refuses to render a file that
+    # is not version 2 rather than guessing at groups.
     results_path = out_dir / "results.json"
-    _write_json(results_path, {"version": 1, "rows": rows})
+    _write_json(results_path, {"version": 2, "rows": rows})
     written.append(results_path)
 
     for summary in summaries:

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import socket
 import subprocess
 import threading
@@ -1998,17 +1999,24 @@ def test_results_parses_its_arguments() -> None:
     assert args.recordings == Path("elsewhere")
 
 
-def test_results_prints_a_row_per_model_pair(capsys: pytest.CaptureFixture[str]) -> None:
-    """`pager-duel results` exits 0 over the committed recordings: one grid row per
-    (breaker, on-call) pair, and refusals shown, never hidden."""
+def test_results_prints_a_table_per_group(capsys: pytest.CaptureFixture[str]) -> None:
+    """`pager-duel results` exits 0 over the committed recordings: one `group:` header per
+    group in alphabetical order, one grid row per (breaker, on-call) pair within that group,
+    and refusals shown, never hidden."""
     assert cli.main(["results"]) == 0
     out = capsys.readouterr().out
     assert "refused" in out
     summaries = results.summarize_recordings(Path("recordings"))
-    pairs = {(s.breaker_model, s.oncall_model) for s in summaries}
-    grid_section = out.split("grid\n", 1)[1]
-    rows = [line for line in grid_section.splitlines() if line.strip() and not line.startswith("breaker")]
-    assert len(rows) == len(pairs)
+    groups = sorted({s.group for s in summaries})
+    headers = [line for line in out.splitlines() if line.startswith("group: ")]
+    assert headers == [f"group: {group}" for group in groups]
+    blocks = re.split(r"^group: ", out, flags=re.MULTILINE)[1:]
+    assert len(blocks) == len(groups)
+    for block, group in zip(blocks, groups, strict=True):
+        grid_part = block.split("\ngrid\n", 1)[1]
+        rows = [line for line in grid_part.splitlines() if line.strip() and not line.startswith("breaker")]
+        pairs = {(s.breaker_model, s.oncall_model) for s in summaries if s.group == group}
+        assert len(rows) == len(pairs)
 
 
 def test_results_over_an_empty_directory_says_so_without_failing(

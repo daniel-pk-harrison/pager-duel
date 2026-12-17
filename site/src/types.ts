@@ -21,9 +21,11 @@ export type IndexFile = {
   matches: MatchRow[];
 };
 
-/** One cell of `results.json`: a breaker against an on-call. The rate is over decided
- * matches only; a cell with nothing decided carries nulls, never zeroes. */
+/** One cell of `results.json`: a breaker against an on-call, within one group. The rate is
+ * over decided matches only; a cell with nothing decided carries nulls, never zeroes. */
 export type ResultsRow = {
+  /** The group: the recording's immediate parent directory under `recordings/`, or `root`. */
+  group: string;
   breaker: string;
   oncall: string;
   attempts: number;
@@ -39,6 +41,8 @@ export type ResultsRow = {
   win_rate_high: number | null;
 };
 
+/** `results.json`. The export writes version 2, whose rows carry `group`; the results page
+ * refuses any other version rather than guessing at groups. */
 export type ResultsFile = {
   version: number;
   rows: ResultsRow[];
