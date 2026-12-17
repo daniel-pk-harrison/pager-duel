@@ -187,10 +187,22 @@ def test_stopping_without_being_asked_why(
     assert (reason is None) is may_stop
 
 
-def test_the_question_says_how_to_stop(keep_going: ModuleType) -> None:
+def test_the_question_says_how_to_pause_and_how_to_carry_on(keep_going: ModuleType) -> None:
     reason = keep_going.decide({}, set[int](), set[int]())
     assert "owner asked you to pause" in reason
-    assert "without calling a tool" in reason
+    assert "carry on by calling a tool now" in reason
+
+
+@pytest.mark.parametrize(
+    ("jobs", "offered"),
+    [([], False), ([{"type": "shell", "command": "PORT=1 timeout 900 uv run pytest"}], True)],
+)
+def test_waiting_is_an_answer_only_while_a_job_runs(
+    keep_going: ModuleType, jobs: list[dict[str, str]], offered: bool
+) -> None:
+    reason = keep_going.decide({"background_tasks": jobs}, set[int](), set[int]())
+    assert ("waiting for a background job" in reason) is offered
+    assert ("Nothing is running that would wake you" in reason) is not offered
 
 
 def test_the_builder_is_asked_only_once(root: Path) -> None:

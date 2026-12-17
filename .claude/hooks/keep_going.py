@@ -4,8 +4,9 @@ Finished means docs/milestones/<n>.md is on main. Parked means an open issue lab
 `parked` whose title starts with `M<n>:`. A turn may also end while a subagent runs, because
 Claude Code wakes the session when it ends.
 The builder is asked once and its answer is accepted: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP is 1 in
-settings.json, and Claude Code starts counting again after each tool call.
-It applies only to the builder: a session whose model runs on this machine.
+settings.json, and Claude Code starts counting again after each tool call. That limit holds for
+every session in this repo.
+The question itself is only for the builder: a session whose model runs on this machine.
 Standard library only.
 """
 
@@ -50,15 +51,25 @@ def find_parked(root: Path) -> set[int]:
 def decide(stop: dict[str, Any], finished: set[int], parked: set[int]) -> str | None:
     """Return what to ask the builder, or None if it may stop."""
     open_ones = [n for n in MILESTONES if n not in finished | parked]
-    if not open_ones or any(job.get("type") in WAKES for job in stop.get("background_tasks") or []):
+    jobs = stop.get("background_tasks") or []
+    if not open_ones or any(job.get("type") in WAKES for job in jobs):
         return None
+    if jobs:
+        may_stop = (
+            "If the owner asked you to pause, or you are waiting for a background job that ends by itself, say which in "
+            "one line without calling a tool, and the turn ends. A server does not end by itself."
+        )
+    else:
+        may_stop = (
+            "If the owner asked you to pause, say so in one line without calling a tool, and the turn ends. "
+            "Nothing is running that would wake you, and CI or a merge does not: to wait for one, run "
+            "`timeout <seconds> gh pr checks <number> --watch` in the background."
+        )
     return (
-        f"Automatic check, not the owner. Milestones still open: {', '.join(f'M{n}' for n in open_ones)}. If the owner "
-        "asked you to pause, or you are waiting for a job that ends by itself, say which in one line without calling a "
-        "tool, and the turn ends. A server does not end by itself. Otherwise carry on: check `git status`, open pull "
-        "requests, the plan and its ledger, then do the next task. If a milestone cannot proceed without the owner, open "
-        "an issue labelled `parked`, titled `M<n>: <what is needed>`, saying what was tried and what is needed, then do "
-        "work that does not depend on it."
+        f"Automatic check, not the owner. Milestones still open: {', '.join(f'M{n}' for n in open_ones)}. {may_stop} "
+        "Otherwise carry on by calling a tool now: check `git status`, open pull requests, the plan and its ledger, then "
+        "do the next task. If a milestone cannot proceed without the owner, open an issue labelled `parked`, titled "
+        "`M<n>: <what is needed>`, saying what was tried and what is needed, then do work that does not depend on it."
     )
 
 
