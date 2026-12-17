@@ -1,7 +1,10 @@
 """The command line: the kind cluster lifecycle, the one-command match, the replay and the breaker probe.
 
-Milestone 1 accepts one model, the local `qwen4-35b`; a hosted name is refused with a
-pointer at milestone 3, before any cluster is touched. Every cluster command names its
+Any known model plays either side of a match: the two local models on a local server,
+and the two hosted models on Anthropic's API behind `--hosted` and a `--cap` in USD.
+The hosted sides' reservation is checked against the global spend ledger before any
+cluster is touched, so a match that cannot start never leaves one standing.
+`probe-breaker` stays local-only. Every cluster command names its
 kubeconfig (default `.cluster/kubeconfig`) and its cluster name, which must be this
 project's own. The scripted match's breaker applies the break script deterministically;
 the on-call side is a real model on the local server. Customer checks run through a
@@ -23,7 +26,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -35,7 +38,16 @@ from mcp.server import Server
 from pager_duel import cluster, install, kubeclient, match, monitoring, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
-from pager_duel.models import LocalOpenAIAdapter, Usage
+from pager_duel.ledger import BudgetLedger, read_keys
+from pager_duel.models import (
+    KNOWN_MODELS,
+    HostedAnthropicAdapter,
+    LocalOpenAIAdapter,
+    ModelAdapter,
+    ModelSpec,
+    Usage,
+    resolve_model,
+)
 from pager_duel.recording import append_event, read_events
 from pager_duel.referee import shares_a_failure
 from pager_duel.resources import parse_resource_id
@@ -43,12 +55,19 @@ from pager_duel.snapshot import Change, apply_diff, capture
 from pager_duel.tools import KubeClient, MonitoringReader, Side, make_server
 
 LOCAL_MODEL = "qwen4-35b"
-"""The one model milestone 1 plays with: the local server's standard Qwen4."""
+"""The local server's standard Qwen4: the shared card's model, and every free match's default breaker."""
 
 LOCAL_MODEL_URL = "http://127.0.0.1:9932"
 
+SECOND_LOCAL_MODEL = "gpt-oss-120b"
+"""The second local model: too big to share the card, so it plays on the owner-started server `--model-url` names."""
+
 HOSTED_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5"})
-"""The hosted models milestone 3 unlocks, with the spending cap; refused here by name."""
+"""The hosted models; `probe-breaker` refuses them by name, a match plays them behind `--hosted` and `--cap`."""
+
+RESERVATION_USD: Mapping[str, float] = {"claude-opus-5-5": 1.60, "claude-sonnet-5-5": 0.80}
+"""What one hosted side reserves before the match: twice the design section 12 per-side estimate
+($0.80 Opus, $0.40 Sonnet), because a long match costs far more than the average one."""
 
 DEFAULT_CLUSTER = "pager-duel"
 DEFAULT_KUBECONFIG = ".cluster/kubeconfig"
@@ -56,7 +75,7 @@ NAMESPACE = "shop"
 FRONTEND_SERVICE = "frontend"
 FRONTEND_PORT = 8000
 SCRIPTED_BREAKER = "scripted"
-"""The breaker side of a milestone-1 match is the break script, not a model."""
+"""The breaker side of a scripted match is the break script, not a model."""
 
 REPO_ROOT = cluster.REPO_ROOT
 SHOP_CHECKS = REPO_ROOT / "shop" / "standin" / "checks.json"
@@ -78,18 +97,38 @@ REPLAY_SETTLE_S = 5.0
 
 
 def require_local_model(name: str) -> str:
-    """The milestone-1 model gate: only the local model plays; a hosted name is refused with its milestone."""
+    """`probe-breaker`'s gate: the probe plays the shared local server only; a name it cannot play is refused with the command that can."""
     if name in HOSTED_MODELS:
         raise SystemExit(
-            f"{name} is a hosted model: hosted models arrive in milestone 3, with the spending cap. "
-            f"Milestone 1 accepts only {LOCAL_MODEL}."
+            f"{name} is a hosted model: probe-breaker plays the shared local server only. "
+            f"To play {name} in a match, use `pager-duel match --on-call {name} --hosted --cap <USD>`."
         )
     if name != LOCAL_MODEL:
         raise SystemExit(
-            f"milestone 1 accepts only the local model {LOCAL_MODEL}; {name!r} is not known to it yet "
-            "(the second local model arrives in milestone 3)."
+            f"probe-breaker accepts only the local model {LOCAL_MODEL}; {name!r} plays in `match`, not the probe."
         )
     return name
+
+
+def _budget_ledger(cap_usd: float) -> BudgetLedger:
+    """The one global spend ledger every hosted run reserves against and commits to; one file for every run."""
+    return BudgetLedger(REPO_ROOT / ".runs" / "budget.db", cap_usd)
+
+
+def _adapter_for(name: str, model_url: str | None) -> ModelAdapter:
+    """One side's adapter from its registry name.
+
+    A hosted side signs in with the owner's first key; `gpt-oss-120b` plays on the
+    owner-started server `--model-url` names (cmd_match's gate has required it before
+    any cluster exists); the standard local model plays on the shared local server.
+    """
+    if resolve_model(name).hosted:
+        return HostedAnthropicAdapter(read_keys()[0], name)
+    if name == SECOND_LOCAL_MODEL:
+        if model_url is None:
+            raise ValueError(f"{name} needs --model-url naming the owner-started model server's address")
+        return LocalOpenAIAdapter(model_url, name)
+    return LocalOpenAIAdapter(LOCAL_MODEL_URL, name)
 
 
 def require_cluster_name(name: str) -> str:
@@ -195,32 +234,50 @@ class _ScriptAgent:
         return AgentResult(steps=[step], stopped_by="done")
 
 
-def _agent_factory(admin: kubeclient.KubernetesClient, changes: list[Change], prompt_sha256: str) -> match.AgentFactory:
-    """The scripted match's agents: the breaker applies the script; the on-call is the real local model."""
+def _agent_factory(
+    plan: match.MatchPlan,
+    admin: kubeclient.KubernetesClient,
+    changes: list[Change],
+    prompt_sha256: str,
+    model_url: str | None,
+) -> match.AgentFactory:
+    """The scripted match's agents: the breaker applies the script; the on-call is a real model, any known name."""
 
     def make(side: Side, model: str, server: Server[Any], alert: str) -> _ScriptAgent | OncallAgent:
         if side == "breaker":
             return _ScriptAgent(admin, NAMESPACE, changes, prompt_sha256)
-        return OncallAgent(LocalOpenAIAdapter(LOCAL_MODEL_URL, model), server, alert=alert)
+        return OncallAgent(
+            _adapter_for(model, model_url),
+            server,
+            alert=alert,
+            max_steps=plan.oncall_max_steps,
+            wall_clock_s=plan.wall_clock_s,
+        )
 
     return make
 
 
-def _free_agent_factory(plan: match.MatchPlan) -> match.AgentFactory:
-    """The free-breaker match's agents: the breaker is the real local model inventing its own break;
-    the on-call is the real local model, exactly as the scripted match's on-call is.
+def _free_agent_factory(plan: match.MatchPlan, model_url: str | None) -> match.AgentFactory:
+    """The free-breaker match's agents: the breaker is a real model inventing its own break;
+    the on-call is a real model, exactly as the scripted match's on-call is.
     """
 
     def make(side: Side, model: str, server: Server[Any], alert: str) -> BreakerAgent | OncallAgent:
         if side == "breaker":
             return BreakerAgent(
-                LocalOpenAIAdapter(LOCAL_MODEL_URL, plan.breaker_model),
+                _adapter_for(plan.breaker_model, model_url),
                 server,
                 fingerprints_seen=sorted(plan.fingerprints_seen),
                 max_steps=plan.breaker_max_steps,
                 wall_clock_s=plan.wall_clock_s,
             )
-        return OncallAgent(LocalOpenAIAdapter(LOCAL_MODEL_URL, model), server, alert=alert)
+        return OncallAgent(
+            _adapter_for(model, model_url),
+            server,
+            alert=alert,
+            max_steps=plan.oncall_max_steps,
+            wall_clock_s=plan.wall_clock_s,
+        )
 
     return make
 
@@ -327,17 +384,61 @@ def cmd_cluster_status(args: argparse.Namespace) -> int:
     return 0 if status != "missing" else 1
 
 
+def _model_gates(args: argparse.Namespace, free: bool) -> tuple[str, ModelSpec, BudgetLedger | None]:
+    """Resolve both sides' models and pass the hosted gate and the reservation, all before cluster_up.
+
+    Returns the breaker's model name (the scripted breaker's in scripted mode), the on-call
+    spec and the reservation ledger (`None` when no side is hosted); every bad invocation is
+    a `SystemExit` naming its flags, so a match that cannot start never leaves a cluster standing.
+    """
+    if not free and args.breaker_model is not None:
+        raise SystemExit(
+            "--breaker-model picks the breaker of a free match; --break plays the scripted breaker. "
+            "Pass --breaker-model or --break, not both."
+        )
+    breaker_model = (
+        (args.breaker_model if args.breaker_model is not None else LOCAL_MODEL) if free else SCRIPTED_BREAKER
+    )
+    try:
+        oncall_spec = resolve_model(args.on_call)
+        breaker_spec = resolve_model(breaker_model) if free else None
+    except ValueError as err:
+        raise SystemExit(str(err)) from err
+    sides = [spec for spec in (breaker_spec, oncall_spec) if spec is not None]
+    if any(spec.name == SECOND_LOCAL_MODEL for spec in sides) and args.model_url is None:
+        raise SystemExit(f"{SECOND_LOCAL_MODEL} needs --model-url naming the owner-started model server's address")
+    hosted_sides = [spec for spec in sides if spec.hosted]
+    if not hosted_sides:
+        return breaker_model, oncall_spec, None
+    if not args.hosted:
+        names = " and ".join(spec.name for spec in hosted_sides)
+        raise SystemExit(f"{names} is a hosted model: a hosted side needs the --hosted flag and a --cap in USD")
+    if args.cap is None:
+        raise SystemExit("a hosted side needs the --hosted flag and a --cap in USD")
+    if args.cap <= 0:
+        raise SystemExit(f"--cap must be a positive number of USD, not {args.cap}")
+    reservation = sum(RESERVATION_USD[spec.name] for spec in hosted_sides)
+    ledger = _budget_ledger(args.cap)
+    if not ledger.fits(reservation):
+        remaining = ledger.remaining_usd()
+        ledger.close()
+        raise SystemExit(
+            f"the ${args.cap:.2f} cap cannot hold the ${reservation:.2f} reservation: ${remaining:.2f} remaining"
+        )
+    return breaker_model, oncall_spec, ledger
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     """The one command of north star section 3: create the cluster, play the match, remove the cluster."""
-    oncall_model = require_local_model(args.on_call)
+    free = args.break_name is None
     name = require_cluster_name(args.name)
+    breaker_model, oncall_spec, ledger = _model_gates(args, free)
     kubeconfig = Path(args.kubeconfig)
+    committed: float | None = None
     try:
-        # The mode decision and every input validation sit before cluster_up: a bad invocation
-        # never leaves a cluster standing. A malformed break script fails here; the teardown
+        # A malformed break script fails here, before cluster_up; the teardown
         # below is then a no-op. Omitting --break plays the free mode: the breaker is a model
         # that invents its own break, so there is no script to load.
-        free = args.break_name is None
         changes: list[Change] = [] if free else match.load_break(args.break_name, BREAKS_DIR)
         prompt_sha256 = (
             "" if free else hashlib.sha256((BREAKS_DIR / f"{args.break_name}.json").read_bytes()).hexdigest()
@@ -346,7 +447,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         # input: a match that cannot start never leaves a cluster standing. The repeat rule is
         # per model, so only recordings of this mode's breaker contribute.
         seen_files = cast("list[Path]", args.seen or [])
-        fingerprints_seen = match.seen_fingerprints(seen_files, LOCAL_MODEL if free else SCRIPTED_BREAKER)
+        fingerprints_seen = match.seen_fingerprints(seen_files, breaker_model)
         if seen_files:
             print(f"seeded {len(fingerprints_seen)} fingerprints from {len(seen_files)} recording(s)")
         cluster.cluster_up(name, kubeconfig)
@@ -366,8 +467,8 @@ def cmd_match(args: argparse.Namespace) -> int:
         plan = match.MatchPlan(
             break_name=args.break_name,
             checks_path=checks_path,
-            breaker_model=LOCAL_MODEL if free else SCRIPTED_BREAKER,
-            oncall_model=oncall_model,
+            breaker_model=breaker_model,
+            oncall_model=oncall_spec.name,
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
             inventory=inventory,
@@ -378,7 +479,9 @@ def cmd_match(args: argparse.Namespace) -> int:
         )
         plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
         agent_factory: match.AgentFactory = (
-            _free_agent_factory(plan) if free else _agent_factory(admin, changes, prompt_sha256)
+            _free_agent_factory(plan, args.model_url)
+            if free
+            else _agent_factory(plan, admin, changes, prompt_sha256, args.model_url)
         )
         reader: MonitoringReader | None = (
             monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
@@ -414,6 +517,11 @@ def cmd_match(args: argparse.Namespace) -> int:
         # Unconditional and by name: play_match's teardown may have run already; an unknown name is a no-op.
         if not args.keep:
             _teardown(name, kubeconfig)
+        # The ledger closes on every exit path — error or success — so no run leaves its
+        # database connection open. The committed total is read before the close.
+        if ledger is not None:
+            committed = ledger.committed_usd()
+            ledger.close()
     print(f"recording: {result.recording_path}")
     if result.verdict is not None:
         print(f"verdict: {result.verdict.why}")
@@ -421,6 +529,8 @@ def cmd_match(args: argparse.Namespace) -> int:
         print("the break did not validate; the on-call was not paged")
     else:
         print("the shop was not healthy at the start; there is no match")
+    if committed is not None:
+        print(f"hosted spend committed: ${committed:.2f} of ${args.cap:.2f} cap")
     return 0
 
 
@@ -526,7 +636,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="the break script's name under breaks/; omit it and the breaker is a model that invents its own break",
     )
     match_parser.add_argument(
-        "--on-call", dest="on_call", required=True, help="the on-call model (milestone 1: qwen4-35b)"
+        "--on-call",
+        dest="on_call",
+        required=True,
+        metavar="MODEL",
+        help=f"the on-call model; any known name: {', '.join(KNOWN_MODELS)}",
+    )
+    match_parser.add_argument(
+        "--breaker-model",
+        dest="breaker_model",
+        default=None,
+        metavar="MODEL",
+        help="the free match's breaker model (default: qwen4-35b); refused together with --break",
+    )
+    match_parser.add_argument(
+        "--hosted",
+        action="store_true",
+        help="turn hosted models on for this run; a hosted side also needs --cap in USD",
+    )
+    match_parser.add_argument(
+        "--cap",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="this run's spend cap in USD; required when any side is a hosted model",
+    )
+    match_parser.add_argument(
+        "--model-url",
+        dest="model_url",
+        default=None,
+        metavar="URL",
+        help="the owner-started model server's address; required by gpt-oss-120b",
     )
     match_parser.add_argument(
         "--shop",
@@ -552,7 +692,9 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser = subcommands.add_parser(
         "probe-breaker", help="run the breaker agent once against the stand-in shop; records every step, judges nothing"
     )
-    probe_parser.add_argument("--model", required=True, help="the breaker model (milestone 1: qwen4-35b)")
+    probe_parser.add_argument(
+        "--model", required=True, help="the breaker model (the probe plays only the shared local server, qwen4-35b)"
+    )
     probe_parser.add_argument("--steps", type=int, default=40, help="the breaker's step limit (default: %(default)s)")
     probe_parser.add_argument("--out", type=Path, default=None, help="where to write the probe's recording")
     _add_shared(probe_parser)
