@@ -9,7 +9,15 @@ import pytest
 
 from pager_duel.checks import RoundResult
 from pager_duel.recording import Event, read_events
-from pager_duel.referee import FLAGD_SURFACE, Validation, Verdict, judge, recompute_verdict, validate_break
+from pager_duel.referee import (
+    FLAGD_SURFACE,
+    Validation,
+    Verdict,
+    judge,
+    recompute_verdict,
+    shares_a_failure,
+    validate_break,
+)
 from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change
 
@@ -218,3 +226,12 @@ def test_rule_three_passes_on_one_shared_check_and_fails_when_disjoint() -> None
     disjoint = _validate_rounds(no_action=no_action, replay=RoundResult(passed=[], failed=["cart"], observed={}))
     assert disjoint.rules["replay_shares_failure"] is False
     assert disjoint.passed is False
+
+
+def test_shares_a_failure_is_one_common_check_or_none() -> None:
+    # The referee's rule 3 and the replay-break diagnostic must share one
+    # definition of "the replay matches": at least one common failing check.
+    assert shares_a_failure(["checkout", "cart"], ["checkout"]) is True
+    assert shares_a_failure(["cart"], ["checkout"]) is False
+    assert shares_a_failure([], ["checkout"]) is False
+    assert shares_a_failure(["checkout"], []) is False

@@ -278,7 +278,9 @@ class _World:
     async def manifested_round(
         self, phase: str, window_s: float, gap_s: float, share_with: frozenset[str] | None = None
     ) -> RoundResult:
-        """Rounds until one fails or the window runs out; the deciding round is the result.
+        """Rounds until the window runs out or a failing round ends it: the first failing round
+        with no `share_with`, a round failing a check in `share_with` with one. The deciding
+        round is the result.
 
         A break can take minutes to show itself — a Deployment change only fails traffic once
         the new pods have rolled out — so a single round at the moment of application judges

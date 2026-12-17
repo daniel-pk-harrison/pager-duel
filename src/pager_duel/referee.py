@@ -24,6 +24,7 @@ Task 15's gate agree):
 Standard library only.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -73,6 +74,16 @@ class Verdict:
     why: str
 
 
+def shares_a_failure(replay_failed: Iterable[str], no_action_failed: Iterable[str]) -> bool:
+    """True when at least one check failed in both rounds — the referee's replay rule.
+
+    One definition for every consumer: the referee's rule 3 and the
+    `replay-break` diagnostic must never disagree about what "the replay
+    matches" means.
+    """
+    return bool(set(replay_failed) & set(no_action_failed))
+
+
 def validate_break(
     diff: list[Change],
     no_action_run: RoundResult,
@@ -112,7 +123,7 @@ def validate_break(
     rules = {
         "checks_fail": len(no_action_run.failed) >= 1,
         "no_self_heal": len(no_action_run.failed) >= 1,
-        "replay_shares_failure": bool(set(replay.failed) & set(no_action_run.failed)),
+        "replay_shares_failure": shares_a_failure(replay.failed, no_action_run.failed),
         "repair_heals": not repair_check.failed,
         "inside_shop": not touched & off_limits,
     }

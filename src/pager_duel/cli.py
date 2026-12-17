@@ -37,6 +37,7 @@ from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
 from pager_duel.models import LocalOpenAIAdapter, Usage
 from pager_duel.recording import append_event, read_events
+from pager_duel.referee import shares_a_failure
 from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change, apply_diff, capture
 from pager_duel.tools import MonitoringReader, Side, make_server
@@ -420,7 +421,7 @@ def cmd_match(args: argparse.Namespace) -> int:
 
 
 def cmd_replay_break(args: argparse.Namespace) -> int:
-    """Re-apply a recording's break to a healthy shop and check it fails the same set the recording did."""
+    """Re-apply a recording's break to a healthy shop and check it fails a check the no-action round failed."""
     name = require_cluster_name(args.name)
     kubeconfig = Path(args.kubeconfig)
     recording = Path(args.recording)
@@ -434,7 +435,7 @@ def cmd_replay_break(args: argparse.Namespace) -> int:
         print(f"{recording} holds no break event; there is nothing to replay", file=sys.stderr)
         return 1
     diff = cast("list[Change]", breaks[-1]["diff"])
-    expected = set(cast("list[str]", breaks[-1]["checks_after"]["failed"]))
+    expected = set(cast("list[str]", breaks[-1]["no_action_run"]["failed"]))
     base_url = f"http://127.0.0.1:{_free_port()}"
     try:
         admin = _setup_stand_in(name, kubeconfig)
@@ -449,12 +450,12 @@ def cmd_replay_break(args: argparse.Namespace) -> int:
         replayed = runner(base_url, checks)
     finally:
         _teardown(name, kubeconfig)
-    print(f"the recording failed: {sorted(expected)}")
+    print(f"the no-action round failed: {sorted(expected)}")
     print(f"the replay failed: {sorted(replayed.failed)}")
-    if set(replayed.failed) == expected:
-        print("the replay failed the same set: the break replays")
+    if shares_a_failure(replayed.failed, expected):
+        print("the replay shares a failing check with the no-action round: the break replays")
         return 0
-    print("the replay failed a different set: the break does not replay", file=sys.stderr)
+    print("the replay shares no failing check with the no-action round: the break does not replay", file=sys.stderr)
     return 1
 
 
