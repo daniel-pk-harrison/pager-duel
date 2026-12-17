@@ -8,6 +8,7 @@ dist/
 # Website
 node_modules/
 site/dist/
+site/public/data/
 
 # Local state: cluster settings, the builder's notes, secrets
 .cluster/
