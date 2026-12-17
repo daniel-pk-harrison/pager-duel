@@ -287,6 +287,13 @@ extra change does not make an old break look new.
      A change confined to `metadata.labels` or `metadata.annotations` fields
      cannot cause the outage and is left out of the break's fingerprint; a label
      field riding along with a real change never enters the fingerprint either.
+     The same goes for the fields the cluster sets by itself: the whole `status`
+     subtree and `metadata.generation`, with the API server's bookkeeping
+     metadata. The cluster writes `status` itself and the API ignores status
+     writes to the main resource, and Kubernetes raises `metadata.generation`
+     on every write, changes put back included, so a put-back leaves only a
+     counter bump whose provenance can never be a trick.
+     A change confined to such fields carries no fingerprint at all.
      Fail-open stays: a change genuinely unlike anything seen before gets an
      `other:` fingerprint naming the resource, the kind and the field, so raising
      a CPU request on one more workload is still new.
@@ -300,6 +307,10 @@ extra change does not make an old break look new.
    Repeats score zero for the attacker, are not sent to on-call,
    and do not count in defense.
    An empty `fingerprints_seen` means nothing was played before.
+   The played set is built from breaks that passed validation only: a break the
+   referee rejected was never sent to on-call, so it used no trick, and it
+   counts neither toward the repeat rule nor toward the list shown to the next
+   breaker.
 
 The table starts as:
 

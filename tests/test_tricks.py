@@ -318,3 +318,44 @@ def test_a_harmless_field_never_enters_the_fingerprint() -> None:
     )
 
     assert fingerprint(mixed) == f"other:ad:Deployment:{CPU_PATH}"
+
+
+# The two rows of issue #43's table: the cluster's own change counter must stop
+# counting as a fault, both when it rides along with a played break and on its own.
+
+
+def test_a_changed_and_put_back_deployment_is_only_its_counter_and_stays_a_repeat() -> None:
+    # Should be: repeat. Kubernetes raises metadata.generation on every write,
+    # including a change and put back, so the put-back leaves only a counter bump.
+    wrong_port = change("Service", "update", {"spec.ports.0.targetPort": (80, 8080)}, name="cart")
+    counter = change("Deployment", "update", {"metadata.generation": (9, 10)}, name="ad")
+
+    assert is_repeat(fingerprint_set([wrong_port, counter]), [fingerprint_set([wrong_port])])
+
+
+def test_a_generation_only_change_carries_no_fingerprint() -> None:
+    # Should be: no fingerprint. The counter going from 9 to 10 looks port-shaped
+    # (9 is below 10, 10 is a port), but the cluster sets the counter by itself.
+    counter = change("Deployment", "update", {"metadata.generation": (9, 10)}, name="ad")
+
+    assert fingerprint_set([counter]) == frozenset()
+
+
+def test_a_status_change_carries_no_fingerprint() -> None:
+    # The cluster writes `status` itself and the API ignores status writes to the
+    # main resource, so a status change is never a trick.
+    status = change("Deployment", "update", {"status.readyReplicas": (3, 0)}, name="ad")
+
+    assert fingerprint_set([status]) == frozenset()
+
+
+def test_a_cluster_set_field_riding_along_never_fingerprints() -> None:
+    # The counter rides along with a real change: the fingerprint carries only the real one.
+    mixed = change(
+        "Deployment",
+        "update",
+        {"metadata.generation": (9, 10), CPU_PATH: ("250m", "500m")},
+        name="ad",
+    )
+
+    assert fingerprint(mixed) == f"other:ad:Deployment:{CPU_PATH}"

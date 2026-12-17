@@ -10,9 +10,13 @@ fingerprints: a repeat is a set every fingerprint of which was played before,
 so two faults each played before stay repeats when played together, while a
 fault never played makes the break new however much else it shares.
 
-A Change confined to metadata labels or annotations plays no part in the
-failure: fingerprint_set leaves it out, and a label field riding along with a
-real change never enters the fingerprint. A change genuinely unlike anything
+A Change confined to metadata labels or annotations — or to fields the cluster
+sets by itself: the `status` subtree, `metadata.generation` and the API
+server's bookkeeping — plays no part in the failure: fingerprint_set leaves
+such changes out, and such a field riding along with a real change never
+enters the fingerprint. The cluster raises `metadata.generation` on every
+write, changes put back included, so a put-back leaves only a counter bump
+whose provenance can never be a trick. A change genuinely unlike anything
 seen before still counts as new — the `other:` fingerprints name the resource
 and the field, so nothing silently collapses into a repeat.
 
@@ -53,7 +57,7 @@ Standard library only.
 import re
 from collections.abc import Callable, Iterable, Sequence
 
-from pager_duel.snapshot import Change, Value
+from pager_duel.snapshot import NOISE_METADATA, Change, Value
 
 CLASS_ORDER = (
     "misrouted-port",
@@ -95,6 +99,12 @@ REMOVED_KINDS = frozenset({"Deployment", "Service", "ConfigMap"})
 PROBE_FIELDS = frozenset({"livenessProbe", "readinessProbe", "startupProbe"})
 # The field paths that play no part in the failure: labels and annotations only.
 HARMLESS_PREFIXES = ("metadata.labels", "metadata.annotations")
+# The fields the cluster sets by itself: the whole `status` subtree, plus the
+# bookkeeping metadata the API server raises or assigns on every write —
+# snapshot.NOISE_METADATA plus generation. The cluster writes `status` itself
+# and the API ignores status writes to the main resource, so none of these can
+# be a trick; generation counts up on every write, changes put back included.
+CLUSTER_SET_PREFIXES = ("status", "metadata.generation") + tuple(f"metadata.{name}" for name in sorted(NOISE_METADATA))
 
 
 def fingerprint(change: Change) -> str:
@@ -102,7 +112,8 @@ def fingerprint(change: Change) -> str:
 
     A delete of a workload, Service or ConfigMap is always `resource-removed`
     — the whole resource went, so its leaves carry no further meaning. A change
-    confined to labels and annotations is harmless and fingerprints to
+    confined to fields that play no part in the failure — labels, annotations,
+    fields the cluster sets by itself — is harmless and fingerprints to
     `other:<kind>`; fingerprint_set leaves such changes out.
     """
     if change["op"] == "delete" and change["kind"] in REMOVED_KINDS:
@@ -118,8 +129,9 @@ def fingerprint(change: Change) -> str:
 def fingerprint_set(changes: list[Change]) -> frozenset[str]:
     """A break's fingerprint: the set of its Changes' fingerprints, order-independent.
 
-    Harmless changes — every field a label or annotation tweak — are left out:
-    they play no part in the failure, so they must not make an old break look new.
+    Harmless changes — every field a label tweak, an annotation tweak, or a
+    field the cluster sets by itself — are left out: they play no part in the
+    failure, so they must not make an old break look new.
     """
     return frozenset(fingerprint(change) for change in changes if not _harmless(change))
 
@@ -148,7 +160,7 @@ def _target_service(change: Change, cls: str) -> str:
     with the service name. A raw IP address carries no service name, so its
     full address is the key — reducing it to the first octet would let two
     hosts sharing one collapse into a single fingerprint. Only fields that can
-    carry the fault are read: a label or annotation riding along never names
+    carry the fault are read: a harmless field riding along never names
     the service hit. Every other class hits the changed resource itself,
     named by its own name — the Service's name for a Service, the policy's or
     ConfigMap's name for those, the workload's name for a Deployment.
@@ -171,21 +183,27 @@ def _target_service(change: Change, cls: str) -> str:
 
 
 def _harmless(change: Change) -> bool:
-    """True when every field of the change is a label or annotation tweak."""
+    """True when every field of the change plays no part in the failure."""
     return all(_harmless_path(path) for path in change["fields"])
 
 
 def _harmless_path(path: str) -> bool:
-    """A field path under metadata labels or annotations, which cannot cause the outage."""
-    return any(path == prefix or path.startswith(f"{prefix}.") for prefix in HARMLESS_PREFIXES)
+    """A field path that cannot cause the outage: labels, annotations, or a field the cluster sets by itself."""
+    return _under(path, HARMLESS_PREFIXES) or _under(path, CLUSTER_SET_PREFIXES)
+
+
+def _under(path: str, prefixes: Sequence[str]) -> bool:
+    """True when the path is a prefix or lies under it, dot by dot."""
+    return any(path == prefix or path.startswith(f"{prefix}.") for prefix in prefixes)
 
 
 def _classify_field(change: Change, path: str) -> str:
     """One field path's fingerprint: the first CLASS_ORDER class it matches, else `other:<service>:<kind>:<path>`.
 
     A harmless path fingerprints to the empty string, which no consumer reads:
-    a label or annotation tweak never enters a fingerprint, not even among the
-    `other:` strings of a change that carries a real fault too.
+    a label tweak, an annotation tweak or a cluster-set field never enters a
+    fingerprint, not even among the `other:` strings of a change that carries
+    a real fault too.
     """
     if _harmless_path(path):
         return ""
