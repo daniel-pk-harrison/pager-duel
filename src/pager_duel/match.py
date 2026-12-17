@@ -115,9 +115,11 @@ def seen_fingerprints(paths: Sequence[Path], breaker_model: str) -> frozenset[st
     A file with no `match` event is not a match recording: a ValueError names the file.
     A recording whose requested breaker was a different model contributes nothing — the
     repeat rule is per model (north star section 4). A recording that ended before any
-    break contributes nothing, legitimately. Each recorded diff is fingerprinted as
-    recorded: JSON turned the Changes' field tuples into arrays, and the fingerprint
-    must not drift across that round-trip.
+    break contributes nothing, legitimately. A break the referee rejected was never sent
+    to the on-call side, so it used no trick: only a break event whose validation passed
+    contributes, and one without a passing verdict contributes nothing. Each recorded
+    diff is fingerprinted as recorded: JSON turned the Changes' field tuples into arrays,
+    and the fingerprint must not drift across that round-trip.
     """
     seen: set[str] = set()
     for path in paths:
@@ -129,7 +131,9 @@ def seen_fingerprints(paths: Sequence[Path], breaker_model: str) -> frozenset[st
             continue
         for event in events:
             if event.get("type") == "break":
-                seen |= fingerprint_set(cast("list[Change]", event["diff"]))
+                validation = cast("dict[str, Any] | None", event.get("validation"))
+                if validation is not None and validation.get("passed"):
+                    seen |= fingerprint_set(cast("list[Change]", event["diff"]))
     return frozenset(seen)
 
 
