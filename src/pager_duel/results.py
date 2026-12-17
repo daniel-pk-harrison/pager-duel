@@ -8,7 +8,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from pager_duel.recording import Event, read_events
 
@@ -47,13 +47,41 @@ def _classify(events: Sequence[Event]) -> Outcome:
     return "refused" if refused else "abandoned"
 
 
+def _refuse_mismatched_models(path: Path, match_event: Event, events: Sequence[Event]) -> None:
+    """Every step must name the model its side requested (issue #87): a recording whose steps name
+    a different model was played by that other model, and must not be counted under the requested
+    one. The scripted side's requested name is `scripted` and its steps answer as `scripted`, so
+    the plain equality covers it."""
+    requested = {
+        "breaker": str(match_event.get("requested_breaker_model", "")),
+        "oncall": str(match_event.get("requested_oncall_model", "")),
+    }
+    for event in events:
+        if event.get("type") != "steps":
+            continue
+        side = str(event.get("side", ""))
+        wanted = requested.get(side, "")
+        if not wanted:
+            continue
+        for step in cast("list[dict[str, Any]]", event.get("steps") or []):
+            answered: object = step.get("model")
+            if answered != wanted:
+                raise ValueError(
+                    f"{path}: the {side} side's steps name {answered!r}, but the match requested "
+                    f"{wanted!r}: the recording holds a model that did not play the match and is refused"
+                )
+
+
 def summarize_recording(path: Path) -> MatchSummary:
     """One recording as a MatchSummary. A file with no `match` event is not a match — the probe
-    recording proves it — and raises a ValueError naming the path; `summarize_recordings` skips it."""
+    recording proves it — and raises a ValueError naming the path; `summarize_recordings` skips it.
+    A recording whose steps name a model other than the one requested for that side is refused the
+    same way: the error names the path, the side and both names."""
     events = read_events(path)
     match_event = next((event for event in events if event.get("type") == "match"), None)
     if match_event is None:
         raise ValueError(f"{path} has no match event; it is not a match recording")
+    _refuse_mismatched_models(path, match_event, events)
     steps = sum(len(event.get("steps") or []) for event in events if event.get("type") == "steps")
     return MatchSummary(
         id=path.stem,
