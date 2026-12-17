@@ -163,6 +163,7 @@ class RunLedger:
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS accepted_breaks (break_key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )
+        self._conn.execute("CREATE TABLE IF NOT EXISTS plan (id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL)")
 
     def mark_done(self, match_key: str, recording: str) -> None:
         """Record that the match finished and where its recording is; overwrites an earlier interruption."""
@@ -231,6 +232,20 @@ class RunLedger:
             raise ValueError(
                 f"The run ledger {self._path} holds a corrupt accepted-break row for {break_key!r}: {err}."
             ) from None
+
+    def plan_hash(self) -> str | None:
+        """The plan file's hash the run stored when it started; `None` until a first run stores one."""
+        rows = self._conn.execute("SELECT sha256 FROM plan WHERE id = 1").fetchall()
+        return str(rows[0][0]) if rows else None
+
+    def store_plan_hash(self, sha256: str) -> None:
+        """Record the plan file's hash beside the run's matches (issue #71).
+
+        The first store wins: a run's identity is the plan it started with, so a later store
+        never rewrites it. A resume compares its plan against this hash before replaying a
+        single match.
+        """
+        self._conn.execute("INSERT OR IGNORE INTO plan (id, sha256) VALUES (1, ?)", (sha256,))
 
     def close(self) -> None:
         """Close the database file; every write is already durable, being on an autocommit connection."""

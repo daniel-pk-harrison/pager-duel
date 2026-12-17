@@ -1637,3 +1637,44 @@ def test_an_existing_recording_name_stops_the_run_before_the_cluster(
     assert "already exists" in err
     assert "20261217T120000Z-free-0.jsonl" in err
     assert calls == [], "a run that would merge two recordings never builds a cluster"
+
+
+def test_a_plan_edited_mid_run_is_refused_naming_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Issue #71: free-break labels are positional, so an edited plan remaps the ledger's keys
+    under a resume. The run stores the plan's hash with its first match and refuses a changed
+    plan, naming the run id — a new plan is a new run."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    plan_path = _write_run_plan(tmp_path, breaks=["free"], oncall_models=[cli.LOCAL_MODEL, "gpt-oss-120b"])
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    first = ["run", "--plan", str(plan_path), "--run-id", "overnight-1", "--model-url", "http://127.0.0.1:9999"]
+    assert cli.main(first) == 0, "the first run stores the plan's hash"
+    after_first = len(calls)
+
+    # The operator edits the plan between the pause and the resume: the breaker list changes,
+    # so every free-<j> label names a different model under the same ledger keys.
+    text = plan_path.read_text(encoding="utf-8")
+    edited = text.replace(
+        f"breaker_models:\n  - {cli.LOCAL_MODEL}",
+        f"breaker_models:\n  - {cli.SECOND_LOCAL_MODEL}",
+    )
+    assert edited != text, "the edit must change the plan file"
+    plan_path.write_text(edited, encoding="utf-8")
+
+    assert cli.main(first) == 1
+    err = capsys.readouterr().err
+    assert "has changed" in err
+    assert "overnight-1" in err, "the error names the run whose plan changed"
+    assert len(calls) == after_first, "a refused resume plays no match and builds no cluster"
