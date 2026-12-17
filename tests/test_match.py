@@ -1346,9 +1346,10 @@ async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_al
     assert down == ["down"]
 
     events = read_events(result.recording_path)
-    # schema, match, health, break, steps, checks x3 (hold x2 and post-restart), verdict, checks.
+    # schema, match, health, break, manifest checks, steps, checks x3 (hold x2 and
+    # post-restart), verdict, checks.
     assert " ".join(event["type"] for event in events) == (
-        "schema match health break steps checks checks checks verdict checks"
+        "schema match health break checks steps checks checks checks verdict checks"
     )
     assert events[1]["break"] == "free"
     break_event = next(event for event in events if event["type"] == "break")
@@ -1358,6 +1359,48 @@ async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_al
     assert oncall_steps["alert"] == invention.alert
     verdict_event = next(event for event in events if event["type"] == "verdict")
     assert verdict_event["won"] is True
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_whose_break_never_manifests_pages_nobody(tmp_path: Path) -> None:
+    """The accepted break is applied but never shows on the replayed shop (#67): the manifest
+    window ends without a round failing a check the invention's break failed, so nobody is
+    paged — the result carries no validation and no verdict, and the recording holds the
+    break copy, the manifest round, and nothing after them."""
+    invention = await _accepted_invention(tmp_path, name="unmanifested")
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    def healthy_forever(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[check.name for check in checks], failed=[], observed={})
+
+    def never_paged(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("nobody is paged for a break that never showed")
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=never_paged,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=healthy_forever,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert result.validation is None
+    assert result.verdict is None
+    assert result.stopped_by_budget is False
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(result.recording_path)
+    # schema, match, health, break, checks: the one manifest round saw a healthy shop.
+    assert " ".join(event["type"] for event in events) == "schema match health break checks"
+    manifest = next(event for event in events if event["type"] == "checks")
+    assert manifest["phase"] == "manifest"
+    assert manifest["result"]["failed"] == []
+    assert not [event for event in events if event["type"] == "steps"]
+    assert not [event for event in events if event["type"] == "verdict"]
 
 
 @pytest.mark.anyio

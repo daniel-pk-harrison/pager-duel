@@ -722,10 +722,13 @@ async def play_replayed_match(
     Warm-up, then the accepted diff applied to the healthy shop — no breaker plays, no script
     loads, no re-validation: the referee validated once, at invention. The break event is a
     copy of the invention's, so the replayed recording carries the same diff, rounds, inventory,
-    verdict and alert without re-measuring anything. Steps 5–7 then run exactly as they do in
-    play_match, and the cluster comes down in a `finally`. An invention whose validation failed,
-    or that never produced a break, pages nobody and is refused here. The break label is the
-    invention's own, so the recording cannot tell two labels for one break.
+    verdict and alert without re-measuring anything. After the apply, one window confirms the
+    break went live on this shop — the same no-action window play_match gives a break to
+    matter; a break that never shows is no match and nobody is paged (#67). Steps 5–7 then run
+    exactly as they do in play_match, and the cluster comes down in a `finally`. An invention
+    whose validation failed, or that never produced a break, pages nobody and is refused here.
+    The break label is the invention's own, so the recording cannot tell two labels for one
+    break.
     """
     try:
         if not invention.validation.passed or invention.event is None or invention.alert is None:
@@ -746,6 +749,15 @@ async def play_replayed_match(
         # satisfies the recording gate without re-running a single measurement.
         apply_diff(world.admin, plan.namespace, invention.diff)
         world.emit(dict(invention.event))
+
+        # The break is confirmed live before anyone is paged (#67): the same window play_match
+        # gives a break to matter, ending — by the owner's #37 decision — on a failing round
+        # that shares a check with the invention's own no-action run. A break that never shows
+        # is no match: the rounds are recorded, and the page never goes out.
+        shared = frozenset(invention.event["no_action_run"]["failed"])
+        manifest = await world.manifested_round("manifest", plan.no_action_s, plan.heal_gap_s, share_with=shared)
+        if not set(manifest.failed) & shared:
+            return MatchResult(None, None, recording)
 
         return await _page_and_judge(
             world,
