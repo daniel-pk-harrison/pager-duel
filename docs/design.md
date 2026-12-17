@@ -434,8 +434,9 @@ Every adapter: explicit timeout per call; backoff retry on 429/5xx/timeouts
 honoring `Retry-After`; 4xx validation errors are never retried;
 prompt caching on the hosted side (system prompt and tool definitions as the
 cached prefix — without it the same match costs about four times as much);
-every call traced with model id, prompt version, token counts, latency and the
-match's trace id.
+every call traced with model id, prompt version, token counts and latency; the
+match's recording is the trace — every step event carries these, so there is no
+separate trace id.
 
 The hosted client always passes `base_url="https://api.anthropic.com"` itself:
 the builder's session points `ANTHROPIC_BASE_URL` at the local server, and a
@@ -504,8 +505,9 @@ Recordings do not count toward pull request size, and milestone files point at t
   a global budget ledger, `.runs/budget.db`, shared by every run — the joint
   hosted spend, the cap, and the key-switch record live there, so the pilot and
   the final run draw on one $400;
-  and one run ledger, `.runs/<run-id>/state.db`, holding match status, resume
-  point and the fingerprints played per model.
+  and one run ledger, `.runs/<run-id>/state.db`, holding match status, the
+  resume point and the accepted breaks a resumed run replays instead of
+  inventing again.
   Per-call spend commits (section 11) go to the global ledger as they happen.
   SQLite is stdlib, gives atomic updates for overnight runs, and is the
   local-first default the project's rules name.
@@ -529,7 +531,7 @@ Recordings do not count toward pull request size, and milestone files point at t
 ```sh
 pager-duel cluster up|down|status     # kind lifecycle, always naming .cluster/kubeconfig
 pager-duel match ...                  # one match, full lifecycle: create cluster, play, record, remove
-pager-duel run --plan <file>          # a resumable run: breaks x breaker models x on-call models
+pager-duel run --plan <file>          # a resumable run: each free break invented once, replayed for every on-call
 pager-duel results                    # tables with counts and margins of error, from recordings
 pager-duel site export                # recordings to the static JSON the website reads
 ```
