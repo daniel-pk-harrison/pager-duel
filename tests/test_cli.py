@@ -4,6 +4,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -879,6 +880,7 @@ def _write_run_plan(
     oncall_models: list[str] | None = None,
     recordings_dir: Path | None = None,
     cap_usd: int = 12,
+    seen: list[Path] | None = None,
 ) -> Path:
     """One run plan file under tmp_path, every key `parse_run_plan` requires."""
     recs = recordings_dir or tmp_path / "recordings"
@@ -894,7 +896,7 @@ def _write_run_plan(
         "shop: standin",
         "cluster: pager-duel",
         f'recordings_dir: "{recs}"',
-        "seen: []",
+        *(["seen: []"] if not seen else ["seen:", *(f'  - "{p}"' for p in seen)]),
     ]
     plan_path = tmp_path / "pilot-plan.yaml"
     plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -909,7 +911,7 @@ def _patch_run_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(cli.cluster, "cluster_down", _noop)
 
 
-def _accepted_invention(recording: Path) -> match.Invention:
+def _accepted_invention(recording: Path, *, stopped_by_budget: bool = False) -> match.Invention:
     """One invented break that validated: what a resumed run replays instead of inventing again."""
     return match.Invention(
         diff=[
@@ -925,6 +927,7 @@ def _accepted_invention(recording: Path) -> match.Invention:
         event={"type": "break", "break": "free-0", "repeats": False},
         repeats=False,
         recording=recording,
+        stopped_by_budget=stopped_by_budget,
     )
 
 
@@ -952,13 +955,10 @@ def test_the_grid_invents_one_break_and_replays_it_for_every_oncall_model(
     plan_path = _write_run_plan(tmp_path, breaks=["free"], oncall_models=[cli.LOCAL_MODEL, "gpt-oss-120b"])
     invented: list[tuple[match.MatchPlan, dict[str, object]]] = []
     replays: list[tuple[match.MatchPlan, dict[str, object]]] = []
-    made: list[match.Invention] = []
 
     async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
         invented.append((plan, kwargs))
-        invention = _accepted_invention(cast("Path", kwargs["recording"]))
-        made.append(invention)
-        return invention
+        return _accepted_invention(cast("Path", kwargs["recording"]))
 
     async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
         replays.append((plan, kwargs))
@@ -971,12 +971,15 @@ def test_the_grid_invents_one_break_and_replays_it_for_every_oncall_model(
     assert code == 0
     assert len(invented) == 1, "the breaker runs once for the entry, not once per on-call model"
     assert invented[0][0].oncall_model == cli.LOCAL_MODEL, "the invention's match event names the first on-call"
+    assert invented[0][0].break_name is None, "the invention's match carries no break script"
     assert [plan.oncall_model for plan, _ in replays] == [cli.LOCAL_MODEL, "gpt-oss-120b"], "plan order"
     assert replays[0][1]["invention"] is replays[1][1]["invention"], "both replays face the one accepted break"
-    replayed = cast("match.Invention", replays[0][1]["invention"])
-    assert replayed.diff == made[0].diff
-    assert replayed.alert == made[0].alert
-    assert replayed.event == made[0].event
+    invention_name = Path(cast("Path", invented[0][1]["recording"])).name
+    assert invention_name.endswith("-free-0.jsonl"), "the invention's recording is <stamp>-<label>.jsonl"
+    replay_names = [Path(cast("Path", kwargs["recording"])).name for _, kwargs in replays]
+    assert replay_names == [
+        f"{invention_name[: -len('.jsonl')]}-{oncall}.jsonl" for oncall in (cli.LOCAL_MODEL, "gpt-oss-120b")
+    ], "each replay's recording is <stamp>-<label>-<oncall>.jsonl — never one shared file"
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
@@ -1123,6 +1126,100 @@ def test_a_budget_stop_pauses_the_run_without_playing_further_matches(
         ledger.close()
 
 
+def test_an_invention_stopped_by_budget_pauses_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The invention's own budget stop: marked interrupted — never done, nothing validated — and
+    the entry's replays are not played; a resumed run invents again (issue #42)."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    plan_path = _write_run_plan(tmp_path, breaks=["free"], oncall_models=[cli.LOCAL_MODEL, "gpt-oss-120b"])
+    replays: list[dict[str, object]] = []
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]), stopped_by_budget=True)
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        replays.append(kwargs)
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    assert cli.main(["run", "--plan", str(plan_path), "--model-url", "http://127.0.0.1:9999"]) == 0
+    assert replays == [], "a paused invention plays no replay"
+    assert "the run pauses" in capsys.readouterr().out
+
+    ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "interrupted", "a stopped invention is never done"
+        assert ledger.status(match_key("free-0", cli.LOCAL_MODEL, cli.LOCAL_MODEL)) == "pending"
+    finally:
+        ledger.close()
+
+
+def test_a_run_whose_cap_cannot_hold_the_reservation_exits_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The whole-run reservation gate: a cap that cannot hold the hosted sides is refused before any cluster."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    monkeypatch.setattr(cli, "_budget_ledger", _tmp_budget_ledger(tmp_path))
+    plan_path = _write_run_plan(
+        tmp_path, breaks=["free"], oncall_models=["claude-sonnet-5-5", "claude-opus-5-5"], cap_usd=2
+    )
+    with pytest.raises(SystemExit, match="reservation"):
+        cli.main(["run", "--plan", str(plan_path), "--hosted"])
+    assert calls == [], "a run that cannot hold its reservation never builds a cluster"
+
+
+def test_a_match_whose_reservation_no_longer_fits_pauses_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The per-match gate: the run pauses instead of passing the cap once the next match's reservation no longer fits."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    plan_path = _write_run_plan(
+        tmp_path, breaks=["free"], oncall_models=["claude-sonnet-5-5", "claude-opus-5-5"], cap_usd=3
+    )
+    ledger = BudgetLedger(tmp_path / "budget.db", 3.0)
+
+    def fake_budget(_cap: float) -> BudgetLedger:
+        return ledger
+
+    monkeypatch.setattr(cli, "_budget_ledger", fake_budget)
+    monkeypatch.setattr(cli, "read_keys", _synthetic_keys)
+    replays: list[dict[str, object]] = []
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        replays.append(kwargs)
+        if len(replays) == 1:
+            ledger.commit(2.00, model="claude-sonnet-5-5")
+        return _match_result(cast("Path", kwargs["recording"]))
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    assert cli.main(["run", "--plan", str(plan_path), "--hosted"]) == 0
+    assert len(replays) == 1, "the second match never plays once the cap cannot hold it"
+    assert len(calls) == 2, "the invention and the first match bring up clusters; the paused one never does"
+    assert "the run pauses" in capsys.readouterr().out
+
+    run_ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        first = match_key("free-0", cli.LOCAL_MODEL, "claude-sonnet-5-5")
+        second = match_key("free-0", cli.LOCAL_MODEL, "claude-opus-5-5")
+        assert run_ledger.status(first) == "done", "the match that fit played and finished"
+        assert run_ledger.status(second) == "pending", "the paused match was never touched"
+    finally:
+        run_ledger.close()
+    ledger.close()
+
+
 def test_a_hosted_model_in_the_plan_is_refused_before_the_cluster(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1182,40 +1279,48 @@ def test_a_pipe_in_a_break_entry_or_model_name_is_refused_before_the_cluster(
     assert calls == [], "a plan that cannot build ledger keys never builds a cluster"
 
 
-def test_the_fingerprints_seed_from_the_runs_recordings_directory(
+def test_the_fingerprints_seed_from_the_runs_recordings_directory_and_seen_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _patch_run_lifecycle(monkeypatch, tmp_path)
     recs = tmp_path / "recordings"
-    seen_recording = recs / "old-match.jsonl"
-    append_event(seen_recording, {"type": "match", "break": "free", "requested_breaker_model": cli.LOCAL_MODEL})
-    append_event(
-        seen_recording,
-        {
-            "type": "break",
-            "break": "free",
-            "repeats": False,
-            "validation": {
-                "passed": True,
-                "rules": {
-                    "checks_fail": True,
-                    "no_self_heal": True,
-                    "replay_same_failure": True,
-                    "repair_heals": True,
-                    "inside_shop": True,
-                },
-            },
-            "diff": [
-                {
-                    "op": "update",
-                    "kind": "Service",
-                    "name": "frontend",
-                    "fields": {"spec.ports.0.targetPort": [8000, 53117]},
-                }
-            ],
+    validation = {
+        "passed": True,
+        "rules": {
+            "checks_fail": True,
+            "no_self_heal": True,
+            "replay_same_failure": True,
+            "repair_heals": True,
+            "inside_shop": True,
         },
-    )
-    plan_path = _write_run_plan(tmp_path, breaks=["free"], recordings_dir=recs)
+    }
+
+    def match_recording(path: Path, service: str) -> None:
+        append_event(path, {"type": "match", "break": "free", "requested_breaker_model": cli.LOCAL_MODEL})
+        append_event(
+            path,
+            {
+                "type": "break",
+                "break": "free",
+                "repeats": False,
+                "validation": validation,
+                "diff": [
+                    {
+                        "op": "update",
+                        "kind": "Service",
+                        "name": service,
+                        "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+                    }
+                ],
+            },
+        )
+
+    match_recording(recs / "old-match.jsonl", "frontend")
+    history = tmp_path / "history"
+    history.mkdir()
+    earlier = history / "earlier-match.jsonl"
+    match_recording(earlier, "backend")
+    plan_path = _write_run_plan(tmp_path, breaks=["free"], recordings_dir=recs, seen=[earlier])
     invented: list[match.MatchPlan] = []
 
     async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
@@ -1230,8 +1335,8 @@ def test_the_fingerprints_seed_from_the_runs_recordings_directory(
 
     assert cli.main(["run", "--plan", str(plan_path)]) == 0
     assert len(invented) == 1
-    assert invented[0].fingerprints_seen == {"misrouted-port:frontend"}, (
-        "the run's own recordings directory seeds the repeat rule"
+    assert invented[0].fingerprints_seen == {"misrouted-port:frontend", "misrouted-port:backend"}, (
+        "the seed is the run's recordings directory plus the plan's seen files"
     )
 
 
@@ -1340,15 +1445,61 @@ def test_a_rejected_invention_plays_no_replays(
     monkeypatch.setattr(cli.match, "invent_break", fake_invent)
     monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
 
-    assert cli.main(["run", "--plan", str(plan_path), "--model-url", "http://127.0.0.1:9999"]) == 0
+    args = ["run", "--plan", str(plan_path), "--model-url", "http://127.0.0.1:9999"]
+    assert cli.main(args) == 0
     assert len(invented) == 1
     assert replays == [], "a rejected break is sent to nobody"
     assert "did not validate" in capsys.readouterr().out
+
+    assert cli.main(args) == 0, "the second run resumes cleanly"
+    assert len(invented) == 1, "the rejected verdict is reused on resume, not invented again"
+    assert replays == [], "the resumed run plays no replay for a rejected break either"
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
         assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "done", "the verdict is recorded"
         assert ledger.status(match_key("free-0", cli.LOCAL_MODEL, cli.LOCAL_MODEL)) == "pending"
+    finally:
+        ledger.close()
+
+
+def test_a_shop_that_never_warmed_up_leaves_the_entry_to_a_later_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The warm-up failure: no break was measured, so the entry is marked interrupted (a
+    resumed run retries the invention) and the run carries on to the next entry."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    plan_path = _write_run_plan(tmp_path, breaks=["free", "standin-wrong-port"], oncall_models=[cli.LOCAL_MODEL])
+    invented: list[str] = []
+    scripted: list[dict[str, object]] = []
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        invented.append(cast("str", kwargs["break_label"]))
+        return match.Invention(
+            diff=[],
+            alert=None,
+            validation=Validation(passed=False, rules={}, repeats=False),
+            event=None,
+            repeats=False,
+            recording=cast("Path", kwargs["recording"]),
+        )
+
+    async def fake_play(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        scripted.append(kwargs)
+        return _match_result(tmp_path / "recordings" / "scripted.jsonl")
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_match", fake_play)
+
+    assert cli.main(["run", "--plan", str(plan_path)]) == 0
+    assert invented == ["free-0"], "only the free entry invents"
+    assert len(scripted) == 1, "the next entry plays despite the warm-up failure"
+    assert "never warmed up" in capsys.readouterr().out
+
+    ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "interrupted", "a warm-up failure is never done"
+        assert ledger.status(match_key("standin-wrong-port", "scripted", cli.LOCAL_MODEL)) == "done"
     finally:
         ledger.close()
 
@@ -1376,6 +1527,9 @@ def test_a_scripted_entry_plays_once_per_oncall_model(monkeypatch: pytest.Monkey
     assert [plan.oncall_model for plan, _ in scripted] == [cli.LOCAL_MODEL, "gpt-oss-120b"]
     assert all(plan.break_name == "standin-wrong-port" for plan, _ in scripted)
     assert all(plan.breaker_model == "scripted" for plan, _ in scripted)
+    assert all(kwargs["recorder_dir"] == tmp_path / "recordings" for _, kwargs in scripted), (
+        "the scripted recordings land in the plan's recordings directory"
+    )
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
@@ -1458,3 +1612,28 @@ def test_the_run_id_error_names_the_id_the_run_resolved(
     assert "must be a single path segment" in err
     assert "None" not in err
     assert calls == []
+
+
+class _FixedDatetime:
+    """A `datetime` whose `now` is one fixed instant, so a run's composed recording names are known."""
+
+    @staticmethod
+    def now(tz: timezone) -> datetime:
+        return datetime(2026, 12, 17, 12, 0, 0, tzinfo=tz)
+
+
+def test_an_existing_recording_name_stops_the_run_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A composed recording name already on disk would merge two matches: the run refuses before any cluster."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli.cluster, "cluster_up", _recorder(calls))
+    monkeypatch.setattr(cli, "datetime", _FixedDatetime)
+    plan_path = _write_run_plan(tmp_path, breaks=["free"])
+    (tmp_path / "recordings" / "20261217T120000Z-free-0.jsonl").write_text("", encoding="utf-8")
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    err = capsys.readouterr().err
+    assert "already exists" in err
+    assert "20261217T120000Z-free-0.jsonl" in err
+    assert calls == [], "a run that would merge two recordings never builds a cluster"
