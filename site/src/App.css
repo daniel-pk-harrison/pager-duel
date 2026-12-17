@@ -43,3 +43,53 @@ main {
 .empty {
   color: #8b949e;
 }
+
+.match-list {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.match-list th,
+.match-list td {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  border-bottom: 1px solid #30363d;
+}
+
+.match-list th {
+  color: #8b949e;
+  font-weight: 600;
+}
+
+.match-list td a {
+  color: #58a6ff;
+  text-decoration: none;
+}
+
+.match-list td a:hover {
+  text-decoration: underline;
+}
+
+.outcome {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.85rem;
+}
+
+.outcome.won {
+  color: #3fb950;
+}
+
+.outcome.lost {
+  color: #f85149;
+}
+
+.outcome.refused {
+  color: #d29922;
+}
+
+.outcome.abandoned {
+  color: #8b949e;
+}

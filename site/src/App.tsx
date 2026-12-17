@@ -1,13 +1,5 @@
 import { HashRouter, Link, Route, Routes } from "react-router-dom";
-
-// Placeholder until task 4 adds the real MatchList page and data layer.
-function MatchList() {
-  return (
-    <p className="empty">
-      No matches exported yet — run <code>pager-duel site export</code>.
-    </p>
-  );
-}
+import { MatchList } from "./MatchList";
 
 export default function App() {
   return (
