@@ -70,6 +70,29 @@ main {
   text-decoration: underline;
 }
 
+.results-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.results-table th,
+.results-table td {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  border-bottom: 1px solid #30363d;
+}
+
+.results-table th {
+  color: #8b949e;
+  font-weight: 600;
+}
+
+.footnote {
+  margin: 0.75rem 0 0;
+  color: #8b949e;
+  font-size: 0.85rem;
+}
+
 .outcome {
   display: inline-block;
   padding: 0.1rem 0.5rem;
