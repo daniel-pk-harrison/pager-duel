@@ -38,10 +38,6 @@ failed. The stranded worker is a daemon thread that dies on its own socket timeo
 """
 
 
-class MatchError(RuntimeError):
-    """The match could not be played, or the shop did not come back to healthy after it."""
-
-
 class MatchAgent(Protocol):
     """One side's agent: the state machine runs it and records what it returns."""
 
@@ -79,7 +75,7 @@ class MatchPlan:
     no_action_s: float = 1200.0
     warmup_s: float = 600.0
     warmup_gap_s: float = 2.0
-    heal_s: float = 180.0
+    heal_s: float = 600.0  # the owner's ten minutes (issue #37), the same budget as the warm-up
     heal_gap_s: float = 5.0
     hold_rounds: int = 3
     hold_gap_s: float = 15.0
@@ -279,8 +275,12 @@ class _World:
                 return result
             await asyncio.sleep(self.plan.heal_gap_s)
 
-    async def manifested_round(self, phase: str, window_s: float, gap_s: float) -> RoundResult:
-        """Rounds until one fails or the window runs out; the first failing round is the result.
+    async def manifested_round(
+        self, phase: str, window_s: float, gap_s: float, share_with: frozenset[str] | None = None
+    ) -> RoundResult:
+        """Rounds until the window runs out or a failing round ends it: the first failing round
+        with no `share_with`, a round failing a check in `share_with` with one. The deciding
+        round is the result.
 
         A break can take minutes to show itself — a Deployment change only fails traffic once
         the new pods have rolled out — so a single round at the moment of application judges
@@ -288,6 +288,10 @@ class _World:
         The window is the no-action run's: the referee's established measure of how long a
         break is given to matter. A window with no failing round is an honest "did not
         reproduce", recorded round by round.
+
+        `share_with` is the owner's replay decision (issue #37): a failing round ends the
+        window only when it fails a check in the set — a failing round that shares nothing
+        keeps the window polling, and the window expiry returns the last round.
         """
         deadline = time.monotonic() + window_s
         attempt = 0
@@ -295,7 +299,9 @@ class _World:
             attempt += 1
             result = self.check()
             self.emit({"type": "checks", "phase": phase, "round": attempt, "result": _round_result(result)})
-            if result.failed or time.monotonic() >= deadline:
+            if result.failed and (share_with is None or bool(set(result.failed) & share_with)):
+                return result
+            if time.monotonic() >= deadline:
                 return result
             await asyncio.sleep(gap_s)
 
@@ -424,38 +430,47 @@ async def play_match(
         await world.undo(diff)
         repair = await world.settled_round("repair")
         apply_diff(admin, plan.namespace, diff)
-        replay = await world.manifested_round("replay", plan.no_action_s, plan.heal_gap_s)
+        # The owner's decision (#37): the replay keeps checking until a failing round shares a
+        # check with the no-action run's failures or the window runs out; the deciding round is
+        # the one the break event records.
+        replay = await world.manifested_round(
+            "replay", plan.no_action_s, plan.heal_gap_s, share_with=frozenset(no_action.failed)
+        )
         # An empty fingerprints_seen means nothing was played before: an empty set is never a repeat.
         repeats = bool(plan.fingerprints_seen) and is_repeat(fingerprint_set(diff), [plan.fingerprints_seen])
-        validation = validate_break(diff, checks_after, no_action, replay, repair, plan.inventory, repeats)
-        world.emit(
-            {
-                "type": "break",
-                "break": break_label,
-                "diff": diff,
-                "checks_after": _round_result(checks_after),
-                "no_action_run": _round_result(no_action),
-                "replay": _round_result(replay),
-                "repair_check": _round_result(repair),
-                "inventory": sorted(plan.inventory),
-                "repeats": repeats,
-                "validation": {"passed": validation.passed, "rules": validation.rules},
-            }
-        )
+        validation = validate_break(diff, no_action, replay, repair, plan.inventory, repeats)
+        # The owner's decision (#37): the alert is built from that last no-action round and kept
+        # with the break, so every on-call model gets the same alert; a rejected break pages
+        # nobody, so it carries no alert.
+        alert = _alert(no_action)
+        break_event: Event = {
+            "type": "break",
+            "break": break_label,
+            "diff": diff,
+            "checks_after": _round_result(checks_after),
+            "no_action_run": _round_result(no_action),
+            "replay": _round_result(replay),
+            "repair_check": _round_result(repair),
+            "inventory": sorted(plan.inventory),
+            "repeats": repeats,
+            "validation": {"passed": validation.passed, "rules": validation.rules},
+        }
+        if validation.passed:
+            break_event["alert"] = alert
+        world.emit(break_event)
         if not validation.passed:
             # The repeat verdict is recorded before the reset so the evidence survives a failed
-            # reset round; a failed reset round ends the match here too, as on the won/lost path.
+            # reset round. A reset that does not heal the shop is recorded too (the settled
+            # round emits it): the result already reached is kept and the cluster is thrown away
+            # by the teardown below; the next match starts on a new one (issue #37).
             outcome: Verdict | None = Verdict(won=False, why=REPEAT_WHY) if repeats else None
             if repeats:
                 world.emit({"type": "verdict", "inputs": {"repeat": True}, "won": False, "why": REPEAT_WHY})
             await world.reset(diff)
-            reset = await world.settled_round("reset")
-            if reset.failed:
-                raise MatchError(f"the shop did not return to healthy after the failed break: {reset.failed}")
+            await world.settled_round("reset")
             return MatchResult(validation, outcome, recording)
 
         # 5. Page: the on-call gets what customers see, and nothing about the cause.
-        alert = _alert(checks_after)
         oncall = await agent_factory(
             "oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring), alert
         ).run()
@@ -483,11 +498,11 @@ async def play_match(
             }
         )
 
-        # 7. Reset: the shop returns to healthy, proven by the customer checks.
+        # 7. Reset: the shop returns to healthy, proven by the customer checks. A reset that
+        # does not heal it is recorded, the verdict already reached is kept, and the teardown
+        # throws the cluster away (issue #37).
         await world.reset(diff)
-        reset = await world.settled_round("reset")
-        if reset.failed:
-            raise MatchError(f"the shop did not return to healthy after the match: {reset.failed}")
+        await world.settled_round("reset")
         return MatchResult(validation, verdict, recording)
     finally:
         if not keep_cluster:

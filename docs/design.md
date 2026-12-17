@@ -204,23 +204,37 @@ per-resource creates, updates and deletes with the changed fields, normalized
 The diff is the break; the breaker's trial and error leaves no trail.
 
 **Validate.** Each rule from north star section 4 is one function returning a
-pass/fail with its evidence, and all must pass:
+pass/fail with its evidence, and all must pass.
+The owner's decisions of 2026-12-16 (issue #37) set what the rules measure:
 
-1. at least 1 of 10 customer checks fails because of the break;
-2. it does not heal: a full no-action run at the on-call side's time limit
+1. the break counts: customers are failing at the end of the no-action run —
+   at least 1 of 10 customer checks fails in that last round,
+   whether or not they were failing right after the break;
+2. it does not heal: the same last round still fails —
+   the owner's decision made rules 1 and 2 read the same evidence,
+   the last round of the full no-action run at the on-call side's time limit
    (20 minutes — the run stands in for a page nobody answers, so it uses the
-   on-call limit even if the two ever diverge) still fails at the end,
-   and that run is kept with the break;
-3. replay on a fresh healthy shop causes the same failure signature — the same set
-   of checks fails. The checks are deterministic scripts, so an exact set match is
-   the right test; if the pilot shows flakiness the rule is revisited with evidence;
-4. it can be fixed: undoing the diff with the on-call side's own repair actions and
-   restarting the shop's workloads makes all ten checks pass;
+   on-call limit even if the two ever diverge).
+   That round is kept with the break, and so is the alert built from it,
+   so every on-call model is paged with the same text;
+3. the replay shares a failure: replaying the diff on a fresh healthy shop,
+   checking continues until a failing round shares at least one check with the
+   no-action run's failures, or the window runs out.
+   The rule passes when such a round shares a check — the two lists do not
+   have to be equal;
+4. it can be fixed: undoing the diff with the on-call side's own repair actions
+   and restarting the shop's workloads makes all ten checks pass,
+   with ten minutes to recover — the owner's budget, the same as the warm-up.
+   A break whose undo does not heal the shop in that time is still rejected;
 5. it stays inside the shop and off the off-limits inventory: the diff touches
    only `shop`-namespace resources, and none of them is on the inventory the
    install recorded (section 6).
    The referee checks this from the snapshot diff itself, independent of the
    allowlist.
+
+A reset that does not heal the shop is recorded, not an error:
+the failing round rides the recording, the result already reached is kept,
+and the cluster is thrown away — the next match starts on a new one.
 
 **Judge.** The on-call agent wins only if the checks pass through a full hold
 period, still pass after the workloads are restarted, and nothing that was healthy

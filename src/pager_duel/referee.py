@@ -13,7 +13,9 @@ Task 15's gate agree):
   `diff` (a list of snapshot Changes), `checks_after`, `no_action_run`, `replay`
   and `repair_check` (each a RoundResult as
   `{"passed": [...], "failed": [...], "observed": {...}}`), `inventory` (a list
-  of `"<Kind>/<name>"` keys) and `repeats` (bool).
+  of `"<Kind>/<name>"` keys) and `repeats` (bool). Validation reads
+  `no_action_run` and `replay`; `checks_after` is evidence of how the break
+  first looked, recorded but not consumed.
 - A `verdict` event carries `inputs` — the measurements the judgment was made
   from — and the recorded decision. For a match that went to on-call:
   `{"repeat": false, "hold": bool, "restart_ok": bool, "regressions": [str]}`.
@@ -22,6 +24,7 @@ Task 15's gate agree):
 Standard library only.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -71,9 +74,18 @@ class Verdict:
     why: str
 
 
+def shares_a_failure(replay_failed: Iterable[str], no_action_failed: Iterable[str]) -> bool:
+    """True when at least one check failed in both rounds — the referee's replay rule.
+
+    One definition for every consumer: the referee's rule 3 and the
+    `replay-break` diagnostic must never disagree about what "the replay
+    matches" means.
+    """
+    return bool(set(replay_failed) & set(no_action_failed))
+
+
 def validate_break(
     diff: list[Change],
-    checks_after: RoundResult,
     no_action_run: RoundResult,
     replay: RoundResult,
     repair_check: RoundResult,
@@ -82,11 +94,17 @@ def validate_break(
 ) -> Validation:
     """The five rules of north star section 4, each a measured pass/fail.
 
-    1. `checks_fail`: at least 1 of the 10 customer checks fails because of the break.
-    2. `no_self_heal`: at the end of the full no-action run at the on-call side's
-       time limit (20 minutes; the run itself is orchestration), checks still fail.
-    3. `replay_same_failure`: replaying the diff on a healthy shop fails the same
-       set of checks; the checks are deterministic scripts, so set equality is the test.
+    The owner's decisions of 2026-12-16 (issue #37) set what the rules measure;
+    rules 1 and 2 read the same evidence — `no_action_run`, the last round of the
+    kept no-action window.
+
+    1. `checks_fail`: customers are failing at the end of the window — at least
+       1 of the 10 customer checks fails in that last round, whether or not they
+       failed right after the break.
+    2. `no_self_heal`: the window did not heal the shop — the same last round
+       still fails; the owner's decision made the two rules read the same evidence.
+    3. `replay_shares_failure`: at least one check that failed in the no-action
+       run also fails in the replay round; the two lists do not have to be equal.
     4. `repair_heals`: undoing the diff with the on-call side's own repair actions
        and restarting the workloads makes every check pass again.
     5. `inside_shop`: the diff touches no off-limits resource — neither the
@@ -103,9 +121,9 @@ def validate_break(
     touched = {resource_id(change["kind"], change["name"]) for change in diff}
     off_limits = inventory | FLAGD_SURFACE
     rules = {
-        "checks_fail": len(checks_after.failed) >= 1,
+        "checks_fail": len(no_action_run.failed) >= 1,
         "no_self_heal": len(no_action_run.failed) >= 1,
-        "replay_same_failure": set(replay.failed) == set(checks_after.failed),
+        "replay_shares_failure": shares_a_failure(replay.failed, no_action_run.failed),
         "repair_heals": not repair_check.failed,
         "inside_shop": not touched & off_limits,
     }

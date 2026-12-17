@@ -9,7 +9,15 @@ import pytest
 
 from pager_duel.checks import RoundResult
 from pager_duel.recording import Event, read_events
-from pager_duel.referee import FLAGD_SURFACE, Validation, Verdict, judge, recompute_verdict, validate_break
+from pager_duel.referee import (
+    FLAGD_SURFACE,
+    Validation,
+    Verdict,
+    judge,
+    recompute_verdict,
+    shares_a_failure,
+    validate_break,
+)
 from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change
 
@@ -35,7 +43,6 @@ def _validate(events: list[Event]) -> Validation:
     event = breaks[0]
     return validate_break(
         diff=event["diff"],
-        checks_after=_round(event["checks_after"]),
         no_action_run=_round(event["no_action_run"]),
         replay=_round(event["replay"]),
         repair_check=_round(event["repair_check"]),
@@ -148,7 +155,6 @@ def _validate_with_diff(diff: list[Change], inventory: frozenset[str]) -> Valida
     failing = ["checkout"]
     return validate_break(
         diff=diff,
-        checks_after=RoundResult(passed=[], failed=failing, observed={}),
         no_action_run=RoundResult(passed=[], failed=failing, observed={}),
         replay=RoundResult(passed=[], failed=failing, observed={}),
         repair_check=RoundResult(passed=[], failed=[], observed={}),
@@ -178,3 +184,54 @@ def test_a_shop_diff_outside_the_flagd_surface_still_validates() -> None:
     validation = _validate_with_diff(diff, frozenset())
     assert validation.rules["inside_shop"] is True
     assert validation.passed is True
+
+
+SHOP_DIFF: list[Change] = [{"kind": "Deployment", "name": "cart", "op": "update", "fields": {"spec.replicas": [1, 0]}}]
+
+
+def _validate_rounds(no_action: RoundResult, replay: RoundResult) -> Validation:
+    """validate_break with only the two rounds varied; repair passes, nothing off-limits."""
+    return validate_break(
+        diff=SHOP_DIFF,
+        no_action_run=no_action,
+        replay=replay,
+        repair_check=RoundResult(passed=[], failed=[], observed={}),
+        inventory=frozenset(),
+        repeats=False,
+    )
+
+
+def test_rules_one_and_two_read_the_last_no_action_round() -> None:
+    # The owner's decision (#37): a break counts when customers are failing at
+    # the end of the no-action window, whether or not they failed right after.
+    # Rules 1 and 2 read that same last round, so they always agree.
+    for failing in ([], ["checkout"]):
+        validation = _validate_rounds(
+            no_action=RoundResult(passed=[], failed=failing, observed={}),
+            replay=RoundResult(passed=[], failed=failing, observed={}),
+        )
+        assert validation.rules["checks_fail"] is bool(failing)
+        assert validation.rules["no_self_heal"] is bool(failing)
+
+
+def test_rule_three_passes_on_one_shared_check_and_fails_when_disjoint() -> None:
+    # The owner's decision (#37): the replay matches when at least one check
+    # that failed in the no-action run also fails in the replay; the two lists
+    # do not have to be equal.
+    no_action = RoundResult(passed=[], failed=["checkout"], observed={})
+    shared = _validate_rounds(
+        no_action=no_action, replay=RoundResult(passed=[], failed=["checkout", "cart"], observed={})
+    )
+    assert shared.rules["replay_shares_failure"] is True
+    disjoint = _validate_rounds(no_action=no_action, replay=RoundResult(passed=[], failed=["cart"], observed={}))
+    assert disjoint.rules["replay_shares_failure"] is False
+    assert disjoint.passed is False
+
+
+def test_shares_a_failure_is_one_common_check_or_none() -> None:
+    # The referee's rule 3 and the replay-break diagnostic must share one
+    # definition of "the replay matches": at least one common failing check.
+    assert shares_a_failure(["checkout", "cart"], ["checkout"]) is True
+    assert shares_a_failure(["cart"], ["checkout"]) is False
+    assert shares_a_failure([], ["checkout"]) is False
+    assert shares_a_failure(["checkout"], []) is False
