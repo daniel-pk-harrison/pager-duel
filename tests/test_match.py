@@ -894,6 +894,28 @@ async def test_a_surface_that_worsens_after_the_page_is_a_regression(tmp_path: P
     assert verdict["inputs"]["regressions_baseline"] == []
 
 
+@pytest.mark.anyio
+async def test_a_deployment_surface_that_worsens_after_the_page_is_a_regression(tmp_path: Path) -> None:
+    """The comparison is surface-agnostic: the workload-ready-replicas surface — a
+    deployment that lost healthy replicas after the page — counts the same way the
+    monitoring surface does (issue #46)."""
+    client = FakeClient(_healthy())
+    calls = {"n": 0}
+
+    def worsening() -> list[str]:
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else ["workload-ready-replicas"]
+
+    result = await _play(_plan(), client, tmp_path, regressions=worsening)
+
+    assert result.verdict is not None
+    assert not result.verdict.won
+    assert "workload-ready-replicas" in result.verdict.why
+    verdict = next(event for event in read_events(result.recording_path) if event["type"] == "verdict")
+    assert verdict["inputs"]["regressions"] == ["workload-ready-replicas"]
+    assert verdict["inputs"]["regressions_baseline"] == []
+
+
 def test_load_break_round_trip(tmp_path: Path) -> None:
     """A break script round-trips through JSON without pre-conversion, and apply_diff accepts it."""
     written: list[dict[str, Any]] = [
