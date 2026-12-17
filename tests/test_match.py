@@ -1164,13 +1164,13 @@ def _free_plan() -> match.MatchPlan:
     return dataclasses.replace(_plan(), break_name=None)
 
 
-async def _accepted_invention(tmp_path: Path, name: str = "invention") -> match.Invention:
+async def _accepted_invention(tmp_path: Path, name: str = "invention", label: str = "free") -> match.Invention:
     """One invented-and-validated break on the fake world: the wrong-port breaker, the fake rounds."""
     client = FakeClient(_healthy())
     changes = match.load_break("standin-wrong-port", BREAKS)
     return await match.invent_break(
         _free_plan(),
-        break_label="free",
+        break_label=label,
         recording=tmp_path / f"{name}.jsonl",
         agent_factory=_factory(client, changes),
         kubeconfig=KUBECONFIG,
@@ -1319,7 +1319,6 @@ async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_al
 
     result = await match.play_replayed_match(
         _free_plan(),
-        break_label="free",
         recording=tmp_path / "replay.jsonl",
         invention=invention,
         agent_factory=oncall_only,
@@ -1362,7 +1361,6 @@ async def test_a_budget_stopped_oncall_stops_the_replayed_match(tmp_path: Path) 
     client = FakeClient(_healthy())
     result = await match.play_replayed_match(
         _free_plan(),
-        break_label="free",
         recording=tmp_path / "replay.jsonl",
         invention=invention,
         agent_factory=lambda side, model, server, alert: BudgetStopAgent(),
@@ -1409,7 +1407,6 @@ async def test_a_replayed_match_refuses_an_invention_that_was_never_accepted(tmp
     with pytest.raises(ValueError, match="accepted"):
         await match.play_replayed_match(
             _free_plan(),
-            break_label="free",
             recording=tmp_path / "replay.jsonl",
             invention=rejected,
             agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
@@ -1419,3 +1416,32 @@ async def test_a_replayed_match_refuses_an_invention_that_was_never_accepted(tmp
             teardown=lambda: down.append("down"),
         )
     assert down == ["down"]
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_takes_its_label_from_the_invention(tmp_path: Path) -> None:
+    """One break label in the replayed recording (issue #42 review): the match event and the
+    break copy both carry the invention's own label, so a caller cannot make the recording
+    tell two labels for one break."""
+    invention = await _accepted_invention(tmp_path, name="labelled", label="free-7")
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(
+            lambda: apply_diff(client, NS, invert_diff(changes))
+        ),
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=_fake_rounds(client),
+        teardown=lambda: None,
+    )
+
+    events = read_events(result.recording_path)
+    match_event = next(event for event in events if event["type"] == "match")
+    break_event = next(event for event in events if event["type"] == "break")
+    assert match_event["break"] == "free-7"
+    assert break_event["break"] == "free-7"

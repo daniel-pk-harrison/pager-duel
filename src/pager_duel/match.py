@@ -707,7 +707,6 @@ async def invent_break(
 async def play_replayed_match(
     plan: MatchPlan,
     *,
-    break_label: str,
     recording: Path,
     invention: Invention,
     agent_factory: AgentFactory,
@@ -725,13 +724,15 @@ async def play_replayed_match(
     copy of the invention's, so the replayed recording carries the same diff, rounds, inventory,
     verdict and alert without re-measuring anything. Steps 5–7 then run exactly as they do in
     play_match, and the cluster comes down in a `finally`. An invention whose validation failed,
-    or that never produced a break, pages nobody and is refused here.
+    or that never produced a break, pages nobody and is refused here. The break label is the
+    invention's own, so the recording cannot tell two labels for one break.
     """
     try:
         if not invention.validation.passed or invention.event is None or invention.alert is None:
             raise ValueError(
                 "a replayed match needs an accepted invention: this one's validation failed or no break was validated"
             )
+        break_label = str(invention.event["break"])
         checks = load_checks(plan.checks_path)
         admin, agent = _clients(plan, kubeconfig, client_factory)
         world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
