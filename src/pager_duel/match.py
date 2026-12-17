@@ -94,6 +94,22 @@ class MatchResult:
     stopped_by_budget: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Invention:
+    """One free break, invented and validated: what a replay applies and what the page carries."""
+
+    diff: list[Change]
+    alert: str | None  # the page text; None when validation failed
+    validation: Validation
+    # The emitted break event, copied verbatim into every replayed recording so a replay never
+    # re-measures what the referee already measured. None when no break event was emitted:
+    # a budget stop mid-invention, or a warm-up that never passed.
+    event: Event | None
+    repeats: bool
+    recording: Path  # the invention recording
+    stopped_by_budget: bool = False
+
+
 def load_break(name: str, directory: Path = Path("breaks")) -> list[Change]:
     """One break script as the list of Changes it was written from, pairs unconverted."""
     path = directory / f"{name}.json"
@@ -388,6 +404,12 @@ def _clients(
     return build_clients(kubeconfig, plan.namespace, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s * 2 + 600))
 
 
+def _unvalidated() -> Validation:
+    """The Validation a match that never reached the referee carries — a budget stop, a warm-up
+    that never passed: failed, with no rules to show."""
+    return Validation(passed=False, rules={}, repeats=False)
+
+
 async def _healthy_start(world: _World, plan: MatchPlan) -> RoundResult:
     """Step 1: a fresh install needs warm-up — the shop's own live tests poll up to 600 s for the
     first clean round — so the start polls until a full round passes or the budget runs out,
@@ -617,3 +639,66 @@ async def play_match(
                 teardown()
             else:
                 cluster.teardown(kubeconfig)
+
+
+async def invent_break(
+    plan: MatchPlan,
+    *,
+    break_label: str,
+    recording: Path,
+    agent_factory: AgentFactory,
+    kubeconfig: Path,
+    monitoring: MonitoringReader | None = None,
+    client_factory: Callable[[], tuple[KubeClient, KubeClient]] | None = None,
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult] | None = None,
+    teardown: Callable[[], None] | None = None,
+) -> Invention:
+    """One free break, invented and validated once — the breaker side only (issue #42).
+
+    Runs play_match's steps 1–3 and nothing more: no on-call model ever sees this break here,
+    no verdict is ever emitted, and the cluster comes down in a `finally`. The returned
+    Invention carries what a replay needs — the diff, the one alert every on-call model is
+    paged with, and the emitted break event. A breaker that stops on budget mid-invention
+    returns `stopped_by_budget=True` with no diff and no alert: the spend is already
+    committed by the adapter, and there is nothing to replay.
+    """
+    try:
+        checks = load_checks(plan.checks_path)
+        admin, agent = _clients(plan, kubeconfig, client_factory)
+        world = _World(plan, admin, agent, checks, recording, check_runner if check_runner is not None else run_round)
+        world.emit(_match_event(plan, break_label))
+
+        healthy = await _healthy_start(world, plan)
+        if healthy.failed:
+            # A shop that never warmed up invented nothing: the same shape as a budget stop's,
+            # minus the stop — no break was ever measured, so validation never ran.
+            return Invention(
+                diff=[], alert=None, validation=_unvalidated(), event=None, repeats=False, recording=recording
+            )
+
+        broke = await _break_and_validate(
+            world, plan, break_label=break_label, agent_factory=agent_factory, monitoring=monitoring
+        )
+        if broke is None:
+            return Invention(
+                diff=[],
+                alert=None,
+                validation=_unvalidated(),
+                event=None,
+                repeats=False,
+                recording=recording,
+                stopped_by_budget=True,
+            )
+        return Invention(
+            diff=broke.diff,
+            alert=broke.alert,
+            validation=broke.validation,
+            event=broke.event,
+            repeats=broke.repeats,
+            recording=recording,
+        )
+    finally:
+        if teardown is not None:
+            teardown()
+        else:
+            cluster.teardown(kubeconfig)
