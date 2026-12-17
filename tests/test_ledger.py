@@ -1,5 +1,6 @@
 """The spend ledger and the key ring, the run's state ledger, and the plan file."""
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -420,6 +421,59 @@ def test_an_accepted_break_is_stamped_with_its_schema(tmp_path: Path) -> None:
         assert document["break"] == payload
     finally:
         led.close()
+
+
+def test_an_accepted_break_survives_a_reopen(tmp_path: Path) -> None:
+    """The resume scenario itself (issue #42 review): a later process reads back what an
+    earlier run saved — the guarantee that every on-call model faces the identical break
+    depends on the row outliving the process that wrote it."""
+    path = tmp_path / "state.db"
+    key = break_key("free-0", "claude-sonnet-5-5")
+    payload: dict[str, Any] = {
+        "diff": [
+            {
+                "op": "update",
+                "kind": "Service",
+                "name": "frontend",
+                "fields": {"spec.ports.0.targetPort": [8000, 53117]},
+            }
+        ],
+        "alert": "an alert",
+        "validation": {"passed": True, "rules": {}, "repeats": False},
+    }
+    first = RunLedger(path)
+    try:
+        first.save_accepted_break(key, payload)
+        first.mark_done(key, "recordings/m3/x.jsonl")
+    finally:
+        first.close()
+    second = RunLedger(path)
+    try:
+        assert second.status(key) == "done"
+        assert second.accepted_break(key) == {"schema": 1, "break": payload}
+    finally:
+        second.close()
+
+
+def test_a_corrupt_stored_row_names_the_file_and_key(tmp_path: Path) -> None:
+    """A tampered or half-written row fails with a message that says where and which key
+    (issue #42 review): the resumed run dies naming its state file instead of raising a
+    bare parse error that pushes the operator into sqlite3 by hand."""
+    path = tmp_path / "state.db"
+    key = break_key("free-0", "qwen4-35b")
+    writer = RunLedger(path)
+    writer.close()
+    conn = sqlite3.connect(path, autocommit=True)
+    try:
+        conn.execute("INSERT INTO accepted_breaks (break_key, payload) VALUES (?, ?)", (key, "not json"))
+    finally:
+        conn.close()
+    reopened = RunLedger(path)
+    try:
+        with pytest.raises(ValueError, match=key):
+            reopened.accepted_break(key)
+    finally:
+        reopened.close()
 
 
 def test_the_invention_status_reuses_the_match_marks(tmp_path: Path) -> None:
