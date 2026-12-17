@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 import yaml
 from mcp.server import Server
 
-from pager_duel import cluster, install, kubeclient, match, monitoring, snapshot
+from pager_duel import cluster, install, kubeclient, match, monitoring, results, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
 from pager_duel.ledger import (
@@ -1263,6 +1263,17 @@ def cmd_replay_break(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_results(args: argparse.Namespace) -> int:
+    """The results tables over the committed recordings: every match, then the model grid.
+    Read-only, and no cluster settings needed."""
+    summaries = results.summarize_recordings(Path(args.recordings))
+    if not summaries:
+        print("no recordings")
+        return 0
+    print(results.render_tables(summaries), end="")
+    return 0
+
+
 def cmd_probe_breaker(args: argparse.Namespace) -> int:
     """One breaker run against the stand-in shop, every step recorded; not a judged match, so no verdict."""
     model = require_local_model(args.model)
@@ -1406,6 +1417,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--kubeconfig", default=DEFAULT_KUBECONFIG, help="the kubeconfig every command names (default: %(default)s)"
     )
 
+    results_parser = subcommands.add_parser("results", help="tables with counts and margins of error, from recordings")
+    results_parser.add_argument(
+        "--recordings",
+        type=Path,
+        default=Path("recordings"),
+        help="the recordings directory (default: %(default)s)",
+    )
+
     probe_parser = subcommands.add_parser(
         "probe-breaker", help="run the breaker agent once against the stand-in shop; records every step, judges nothing"
     )
@@ -1428,6 +1447,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "match": cmd_match,
     "run": cmd_run,
     "replay-break": cmd_replay_break,
+    "results": cmd_results,
     "probe-breaker": cmd_probe_breaker,
 }
 

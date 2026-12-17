@@ -13,7 +13,7 @@ from typing import Any, cast
 import pytest
 from mcp.server import Server
 
-from pager_duel import cli, match
+from pager_duel import cli, match, results
 from pager_duel.checks import Check, Expect
 from pager_duel.ledger import BudgetLedger, RunLedger, break_key, match_key
 from pager_duel.models import KNOWN_MODELS, ModelAdapter, ModelCallError
@@ -1765,3 +1765,33 @@ def test_a_run_from_before_the_guard_refuses_a_resume(
     assert "overnight-0" in err, "the error names the run whose plan cannot be verified"
     assert "cannot be verified" in err
     assert calls == [], "a refused resume never builds a cluster"
+
+
+# --- the results command ------------------------------------------------------------------------
+
+
+def test_results_parses_its_arguments() -> None:
+    args = cli.build_parser().parse_args(["results"])
+    assert args.recordings == Path("recordings")
+    args = cli.build_parser().parse_args(["results", "--recordings", "elsewhere"])
+    assert args.recordings == Path("elsewhere")
+
+
+def test_results_prints_a_row_per_model_pair(capsys: pytest.CaptureFixture[str]) -> None:
+    """`pager-duel results` exits 0 over the committed recordings: one grid row per
+    (breaker, on-call) pair, and refusals shown, never hidden."""
+    assert cli.main(["results"]) == 0
+    out = capsys.readouterr().out
+    assert "refused" in out
+    summaries = results.summarize_recordings(Path("recordings"))
+    pairs = {(s.breaker_model, s.oncall_model) for s in summaries}
+    grid_section = out.split("grid\n", 1)[1]
+    rows = [line for line in grid_section.splitlines() if line.strip() and not line.startswith("breaker")]
+    assert len(rows) == len(pairs)
+
+
+def test_results_over_an_empty_directory_says_so_without_failing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["results", "--recordings", str(tmp_path)]) == 0
+    assert "no recordings" in capsys.readouterr().out
