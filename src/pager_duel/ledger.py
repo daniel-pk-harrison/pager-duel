@@ -1,12 +1,20 @@
-"""The spend ledger and the key ring: committed per-call spend against one shared cap, and hosted-key failover."""
+"""The spend ledger and the key ring, a run's state ledger, and the run plan file."""
 
+import math
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
+
+import yaml
 
 SAFETY_MARGIN_USD = 10.0
 KEYS_PATH = Path.home() / ".config" / "pager-duel" / "keys"
+# The cluster-name rule the cli enforces (its require_cluster_name); restated here so the
+# dependency stays one-way — the two must agree.
+DEFAULT_CLUSTER = "pager-duel"
 
 
 def _now() -> str:
@@ -110,3 +118,153 @@ class KeyRing:
             raise AllKeysFailed("Every hosted key failed.")
         self._ledger.note_key_switch(self._index)
         return self._keys[self._index]
+
+
+def match_key(break_label: str, breaker_model: str, oncall_model: str) -> str:
+    """One planned match's stable, human-readable identity: the break, the breaker's model, the on-call's."""
+    return f"{break_label}|{breaker_model}|{oncall_model}"
+
+
+class RunLedger:
+    """One run's state file: which of its planned matches are pending, done, or interrupted.
+
+    A done match is skipped on resume; an interrupted one is replayed from scratch, and the
+    final mark overwrites the earlier one either way.
+    """
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Plain statements on an autocommit connection, no explicit BEGIN: on this
+        # machine's Python 3.15.0 an explicit transaction's writes are dropped (see BudgetLedger).
+        self._conn = sqlite3.connect(path, autocommit=True)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS matches "
+            "(match_key TEXT PRIMARY KEY, status TEXT NOT NULL, recording TEXT, ts TEXT NOT NULL)"
+        )
+
+    def mark_done(self, match_key: str, recording: str) -> None:
+        """Record that the match finished and where its recording is; overwrites an earlier interruption."""
+        self._conn.execute(
+            "INSERT INTO matches (match_key, status, recording, ts) VALUES (?, 'done', ?, ?) "
+            "ON CONFLICT(match_key) DO UPDATE SET status = 'done', recording = excluded.recording, "
+            "ts = excluded.ts",
+            (match_key, recording, _now()),
+        )
+
+    def mark_interrupted(self, match_key: str) -> None:
+        """Record that the match stopped half-played with no recording; a resumed run replays it."""
+        self._conn.execute(
+            "INSERT INTO matches (match_key, status, recording, ts) VALUES (?, 'interrupted', NULL, ?) "
+            "ON CONFLICT(match_key) DO UPDATE SET status = 'interrupted', recording = NULL, ts = excluded.ts",
+            (match_key, _now()),
+        )
+
+    def status(self, match_key: str) -> str:
+        """The match's state: `"pending"` until marked, then `"done"` or `"interrupted"`."""
+        rows = self._conn.execute("SELECT status FROM matches WHERE match_key = ?", (match_key,)).fetchall()
+        return str(rows[0][0]) if rows else "pending"
+
+    def recording_of(self, match_key: str) -> str | None:
+        """The done match's recording path; `None` for an unmarked or interrupted match."""
+        rows = self._conn.execute(
+            "SELECT recording FROM matches WHERE match_key = ? AND status = 'done'", (match_key,)
+        ).fetchall()
+        return str(rows[0][0]) if rows else None
+
+    def close(self) -> None:
+        """Close the database file; every write is already durable, being on an autocommit connection."""
+        self._conn.close()
+
+
+@dataclass(frozen=True, slots=True)
+class RunPlan:
+    """One run as its plan file declares it: the match grid, the cap, and where the results land."""
+
+    breaks: list[str]
+    breaker_models: list[str]
+    oncall_models: list[str]
+    cap_usd: float
+    shop: str
+    cluster: str
+    recordings_dir: Path
+    seen: list[Path]
+
+
+def _require_mapping(data: object, path: Path) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        # ValueError, not TypeError: every plan-file complaint is one ValueError (the plan's rule).
+        raise ValueError(f"The plan file {path} is not a mapping of keys to values.")  # noqa: TRY004
+    return cast("dict[str, Any]", data)
+
+
+def _string_field(mapping: dict[str, Any], key: str, path: Path) -> str:
+    value = mapping.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} must be a string.")  # noqa: TRY004
+    return value
+
+
+def _number_field(mapping: dict[str, Any], key: str, path: Path) -> float:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} must be a number.")  # noqa: TRY004
+    number = float(value)
+    if number < 0:
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} cannot be negative.")
+    if not math.isfinite(number):
+        # An infinite cap would make the margin check never true and the fits check always so;
+        # a NaN stalls every comparison. Neither is a number a run can be played under.
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} must be a finite number.")
+    return number
+
+
+def _string_list(mapping: dict[str, Any], key: str, path: Path) -> list[str]:
+    value = mapping.get(key)
+    if not isinstance(value, list):
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} must be a list of strings.")  # noqa: TRY004
+    items = cast("list[Any]", value)
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError(f"The plan file {path} is missing or malformed: {key!r} must be a list of strings.")
+    return items
+
+
+def parse_run_plan(path: Path) -> RunPlan:
+    """Read a run's plan file. Every key is required; no key has a default.
+
+    Each missing or malformed key, an unknown shop or cluster name, an unreadable file and
+    invalid YAML are all a `ValueError` naming the key and the file. Whether a break entry
+    names a real script is task 7's check, not this one's: only its type is judged here.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ValueError(f"The plan file {path} does not exist.") from None
+    except OSError as err:
+        raise ValueError(f"The plan file {path} cannot be read: {err}.") from None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ValueError(f"The plan file {path} is not valid YAML.") from None
+    mapping = _require_mapping(data, path)
+
+    shop = _string_field(mapping, "shop", path)
+    if shop not in ("real", "standin"):
+        raise ValueError(f"The plan file {path} has an unknown shop {shop!r}: it must be 'real' or 'standin'.")
+
+    cluster = _string_field(mapping, "cluster", path)
+    if cluster != DEFAULT_CLUSTER and not cluster.startswith(f"{DEFAULT_CLUSTER}-"):
+        raise ValueError(
+            f"The plan file {path} has an unknown cluster {cluster!r}: names must be "
+            f"{DEFAULT_CLUSTER!r} or start with {DEFAULT_CLUSTER!r}-."
+        )
+
+    return RunPlan(
+        breaks=_string_list(mapping, "breaks", path),
+        breaker_models=_string_list(mapping, "breaker_models", path),
+        oncall_models=_string_list(mapping, "oncall_models", path),
+        cap_usd=_number_field(mapping, "cap_usd", path),
+        shop=shop,
+        cluster=cluster,
+        recordings_dir=Path(_string_field(mapping, "recordings_dir", path)),
+        seen=[Path(item) for item in _string_list(mapping, "seen", path)],
+    )
