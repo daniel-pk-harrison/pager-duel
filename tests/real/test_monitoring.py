@@ -10,6 +10,7 @@ too — the MCP server's endpoint gate is the first gate, not the only one.
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import Any
@@ -313,12 +314,26 @@ def test_the_description_examples_return_data(real_shop: None) -> None:
 
 
 def test_health_reports_every_inventory_component(real_shop: None) -> None:
-    """health() names every monitoring component of the install record, and a healthy shop is all-true."""
+    """health() names every monitoring component of the install record, and a healthy shop is all-true.
+
+    The reading is patient on purpose. Two fresh-install runs on 2026-12-16
+    read grafana False once, minutes after the readiness gate had passed; a
+    20-minute watch and a loaded reproduction on 2026-12-17 never saw it
+    again, and the kernel log shows no memory kill in either failed run. A
+    single instantaneous read of a live shop is brittle; polling with a
+    timeout is the honest assertion — a component that stays unhealthy still
+    fails the test.
+    """
     record = json.loads((install.REPO_ROOT / "shop" / "real" / "install-record.json").read_text(encoding="utf-8"))
     components = {entry["component"] for entry in record["monitoring"]}
     reader = monitoring.MonitoringReaderImpl(install.KUBECONFIG, install.NAMESPACE)
     try:
-        health = reader.health()
+        deadline = time.monotonic() + 180.0
+        while True:
+            health = reader.health()
+            if all(health.values()) or time.monotonic() >= deadline:
+                break
+            time.sleep(10.0)
     finally:
         reader.stop()
     assert set(health) == components

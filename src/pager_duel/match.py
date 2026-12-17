@@ -471,6 +471,9 @@ async def play_match(
             return MatchResult(validation, outcome, recording)
 
         # 5. Page: the on-call gets what customers see, and nothing about the cause.
+        # The regression baseline is measured here, at the page start: the north star
+        # counts only what was healthy before the page and is worse now (issue #46).
+        baseline = regressions() if regressions is not None else []
         oncall = await agent_factory(
             "oncall", plan.oncall_model, _server(plan, "oncall", agent, monitoring), alert
         ).run()
@@ -487,12 +490,21 @@ async def play_match(
         world.restart_workloads()
         await asyncio.sleep(plan.restart_settle_s)
         restarted = await world.settled_round("post-restart")
-        measured = regressions() if regressions is not None else []
+        # A regression is the comparison, not an absolute reading: only a surface that
+        # was healthy at the page start and is unhealthy at the decision counts.
+        measured_now = regressions() if regressions is not None else []
+        measured = [item for item in measured_now if item not in baseline]
         verdict = judge(hold, not restarted.failed, measured)
         world.emit(
             {
                 "type": "verdict",
-                "inputs": {"repeat": False, "hold": hold, "restart_ok": not restarted.failed, "regressions": measured},
+                "inputs": {
+                    "repeat": False,
+                    "hold": hold,
+                    "restart_ok": not restarted.failed,
+                    "regressions": measured,
+                    "regressions_baseline": baseline,
+                },
                 "won": verdict.won,
                 "why": verdict.why,
             }
