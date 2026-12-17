@@ -673,15 +673,26 @@ class _EntryRecordings:
     invention: Path | None = None
 
 
+def _refuse_duplicate_breaks(breaks: list[str]) -> None:
+    """A repeated break entry would share one ledger key with its twin and be silently skipped."""
+    if len(set(breaks)) != len(breaks):
+        raise ValueError(
+            "The plan file's breaks list has a duplicate entry: every entry needs its own ledger "
+            "key, and a repeat would silently skip the second match."
+        )
+
+
 def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
     """The run's grid, validated whole before any cluster exists.
 
-    A pipe in a break entry or a model name, an unknown model, a missing or malformed break
-    script, a hosted side without its flag: all refused here, because a run that cannot
-    start never leaves a cluster standing. The error types are deliberate: plan content is
-    a `ValueError` naming the file's entry; command-line gates are a `SystemExit` naming
-    the flag, the same shape `cmd_match` uses.
+    A pipe in a break entry or a model name, an unknown model, a duplicate break entry, a
+    missing or malformed break script, a hosted side without its flag: all refused here,
+    because a run that cannot start never leaves a cluster standing. The error types are
+    deliberate: plan content is a `ValueError` naming the file's entry or key; the command's
+    own gates are a `SystemExit` naming the flag or the plan key, the same shape `cmd_match`
+    uses.
     """
+    _refuse_duplicate_breaks(run_plan.breaks)
     for name in [*run_plan.breaker_models, *run_plan.oncall_models]:
         if "|" in name:
             raise ValueError(
@@ -697,9 +708,11 @@ def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
     hosted = [spec for spec in [*breaker_specs, *oncall_specs] if spec.hosted]
     if hosted and not args.hosted:
         names = " and ".join(spec.name for spec in hosted)
-        raise SystemExit(f"{names} is a hosted model: a hosted side needs the --hosted flag and a --cap in USD")
+        raise SystemExit(
+            f"{names} is a hosted model: a hosted side needs the --hosted flag; the plan file's cap_usd is the cap in USD"
+        )
     if hosted and run_plan.cap_usd <= 0:
-        raise SystemExit(f"--cap must be a positive number of USD, not {run_plan.cap_usd}")
+        raise SystemExit(f"The plan file's cap_usd must be a positive number of USD, not {run_plan.cap_usd}")
     if any(spec.name == SECOND_LOCAL_MODEL for spec in [*breaker_specs, *oncall_specs]) and args.model_url is None:
         raise SystemExit(f"{SECOND_LOCAL_MODEL} needs --model-url naming the owner-started model server's address")
 
@@ -883,9 +896,10 @@ def _run_one_match(
             make_factory=make_factory,
             play=play,
         )
-    except (ModelCallError, OSError, ValueError) as err:
-        # Every hosted key failing surfaces here as a clean error: the match is marked
-        # interrupted, the run stops, and no key material ever reaches this line.
+    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
+        # Every hosted key failing, and every cluster-lifecycle failure, surfaces here as a
+        # clean error: the match is marked interrupted, the run stops, and no key material
+        # ever reaches this line.
         ctx.run_ledger.mark_interrupted(key)
         print(f"error: {err}", file=sys.stderr)
         return "stop"
@@ -951,7 +965,7 @@ def _get_invention(ctx: _RunContext, entry: _Entry, invention_recording: Path) -
             make_factory=make_factory,
             play=play,
         )
-    except (ModelCallError, OSError, ValueError) as err:
+    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
         ctx.run_ledger.mark_interrupted(key)
         print(f"error: {err}", file=sys.stderr)
         return None, "stop"
@@ -1057,14 +1071,15 @@ def _run_entry(entry: _Entry, ctx: _RunContext, recordings: _EntryRecordings) ->
     return "next"
 
 
-def _valid_run_id(args: argparse.Namespace, plan_path: Path) -> str | None:
+def _valid_run_id(args: argparse.Namespace, plan_path: Path) -> str:
     """The run's ledger name: `--run-id`, or the plan file's stem so resume works without it.
 
-    A single path segment and nothing else — never a traversal out of `.runs/`.
+    A single path segment and nothing else — never a traversal out of `.runs/`. An invalid id
+    is a `ValueError` naming the id the run actually resolved to.
     """
     run_id = args.run_id if args.run_id is not None else plan_path.stem
     if run_id in ("", ".", "..") or "/" in run_id or "\\" in run_id:
-        return None
+        raise ValueError(f"The run id {run_id!r} must be a single path segment.")
     return run_id
 
 
@@ -1115,14 +1130,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         run_plan = parse_run_plan(args.plan)
         entries = _run_entries(run_plan, args)
+        run_id = _valid_run_id(args, args.plan)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
 
-    run_id = _valid_run_id(args, args.plan)
-    if run_id is None:
-        print(f"error: the run id {args.run_id!r} must be a single path segment", file=sys.stderr)
-        return 1
     name = require_cluster_name(run_plan.cluster)
     kubeconfig = Path(args.kubeconfig)
 
