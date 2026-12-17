@@ -27,7 +27,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -115,6 +115,11 @@ def require_local_model(name: str) -> str:
 def _budget_ledger(cap_usd: float) -> BudgetLedger:
     """The one global spend ledger every hosted run reserves against and commits to; one file for every run."""
     return BudgetLedger(REPO_ROOT / ".runs" / "budget.db", cap_usd)
+
+
+def _run_ledger_path(run_id: str) -> Path:
+    """One run's state file: `.runs/<run-id>/state.db`, the home design section 13 names."""
+    return REPO_ROOT / ".runs" / run_id / "state.db"
 
 
 def _adapter_for(name: str, model_url: str | None, ring: KeyRing | None, budget: BudgetLedger | None) -> ModelAdapter:
@@ -459,6 +464,77 @@ def _report_result(result: match.MatchResult, cap_usd: float, committed: float |
         print(f"hosted spend committed: ${committed:.2f} of ${cap_usd:.2f} cap, ${remaining:.2f} remaining")
 
 
+@dataclasses.dataclass(slots=True)
+class _ShopEnv:
+    """What one match's play needs from the cluster the helper brought up."""
+
+    admin: KubeClient
+    agent: KubeClient
+    reader: MonitoringReader | None
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult]
+    regressions: Callable[[], list[str]]
+
+
+def _play_one(
+    *,
+    name: str,
+    kubeconfig: Path,
+    shop: str,
+    plan: match.MatchPlan,
+    make_factory: Callable[[match.MatchPlan, KubeClient], match.AgentFactory],
+    play: Callable[[match.MatchPlan, match.AgentFactory, _ShopEnv], Coroutine[Any, Any, match.MatchResult]],
+) -> match.MatchResult:
+    """One match on one cluster: up, install the shop, hand the play its clients — the lifecycle
+    `match` and `run` share.
+
+    The caller owns the cluster's teardown (by name, best effort, as it always has) and the
+    play call's error handling; the helper stops the monitoring reader on every exit. `make_factory`
+    builds the match's agents from the plan and the admin client; `play` is the engine entry point,
+    given the shop it runs on.
+    """
+    cluster.cluster_up(name, kubeconfig)
+    if shop == "real":
+        # install_real waits for readiness itself and writes the install's data files.
+        install.install_real(kubeconfig)
+        inventory: frozenset[str] = _real_inventory()
+        checks_path = REAL_CHECKS
+        frontend = (FRONTEND_PROXY_SERVICE, FRONTEND_PROXY_PORT)
+    else:
+        cluster.install_stand_in(kubeconfig, NAMESPACE)
+        cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
+        inventory = frozenset()
+        checks_path = SHOP_CHECKS
+        frontend = (FRONTEND_SERVICE, FRONTEND_PORT)
+    cluster.create_agent_rbac(kubeconfig, NAMESPACE)
+    plan = dataclasses.replace(plan, checks_path=checks_path, inventory=inventory)
+    admin, agent = kubeclient.build_clients(
+        kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
+    )
+    plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
+    agent_factory = make_factory(plan, admin)
+    reader: MonitoringReader | None = monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if shop == "real" else None
+    try:
+        return asyncio.run(
+            play(
+                plan,
+                agent_factory,
+                _ShopEnv(
+                    admin,
+                    agent,
+                    reader,
+                    service_forward_round(kubeconfig, NAMESPACE, *frontend),
+                    _regressions(admin, reader),
+                ),
+            )
+        )
+    finally:
+        if reader is not None:
+            try:
+                reader.stop()
+            except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
+                print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     """The one command of north star section 3: create the cluster, play the match, remove the cluster."""
     free = args.break_name is None
@@ -485,68 +561,54 @@ def cmd_match(args: argparse.Namespace) -> int:
         fingerprints_seen = match.seen_fingerprints(seen_files, breaker_model)
         if seen_files:
             print(f"seeded {len(fingerprints_seen)} fingerprints from {len(seen_files)} recording(s)")
-        cluster.cluster_up(name, kubeconfig)
-        if args.shop == "real":
-            # install_real waits for readiness itself and writes the install's data files.
-            install.install_real(kubeconfig)
-            inventory = _real_inventory()
-            checks_path = REAL_CHECKS
-            frontend = (FRONTEND_PROXY_SERVICE, FRONTEND_PROXY_PORT)
-        else:
-            cluster.install_stand_in(kubeconfig, NAMESPACE)
-            cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
-            inventory: frozenset[str] = frozenset()
-            checks_path = SHOP_CHECKS
-            frontend = (FRONTEND_SERVICE, FRONTEND_PORT)
-        cluster.create_agent_rbac(kubeconfig, NAMESPACE)
         plan = match.MatchPlan(
             break_name=args.break_name,
-            checks_path=checks_path,
+            checks_path=SHOP_CHECKS,  # the helper replaces it once the shop is up
             breaker_model=breaker_model,
             oncall_model=oncall_spec.name,
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
-            inventory=inventory,
+            inventory=frozenset(),  # the helper replaces it once the shop is up
             fingerprints_seen=fingerprints_seen,
         )
-        admin, agent = kubeclient.build_clients(
-            kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
-        )
-        plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
-        agent_factory: match.AgentFactory = (
-            _free_agent_factory(plan, args.model_url, ring, ledger)
-            if free
-            else _agent_factory(plan, admin, changes, prompt_sha256, args.model_url, ring, ledger)
-        )
-        reader: MonitoringReader | None = (
-            monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
-        )
+
+        def make_factory(played: match.MatchPlan, admin: KubeClient) -> match.AgentFactory:
+            return (
+                _free_agent_factory(played, args.model_url, ring, ledger)
+                if free
+                else _agent_factory(played, admin, changes, prompt_sha256, args.model_url, ring, ledger)
+            )
+
+        def play(
+            played: match.MatchPlan, agent_factory: match.AgentFactory, env: _ShopEnv
+        ) -> Coroutine[Any, Any, match.MatchResult]:
+            return match.play_match(
+                played,
+                agent_factory=agent_factory,
+                recorder_dir=RECORDINGS_DIR,
+                kubeconfig=kubeconfig,
+                client_factory=lambda: (env.admin, env.agent),
+                check_runner=env.check_runner,
+                regressions=env.regressions,
+                monitoring=env.reader,
+                keep_cluster=args.keep,
+                breaks_dir=BREAKS_DIR,
+            )
+
         try:
-            result = asyncio.run(
-                match.play_match(
-                    plan,
-                    agent_factory=agent_factory,
-                    recorder_dir=RECORDINGS_DIR,
-                    kubeconfig=kubeconfig,
-                    client_factory=lambda: (admin, agent),
-                    check_runner=service_forward_round(kubeconfig, NAMESPACE, *frontend),
-                    regressions=_regressions(admin, reader),
-                    monitoring=reader,
-                    keep_cluster=args.keep,
-                    breaks_dir=BREAKS_DIR,
-                )
+            result = _play_one(
+                name=name,
+                kubeconfig=kubeconfig,
+                shop=args.shop,
+                plan=plan,
+                make_factory=make_factory,
+                play=play,
             )
         except (ModelCallError, OSError, ValueError) as err:
             # Every hosted key failing surfaces here as a clean error: the run pauses with an
             # error, never skips a match silently, and no key material ever reaches this line.
             print(f"error: {err}", file=sys.stderr)
             return 1
-        finally:
-            if reader is not None:
-                try:
-                    reader.stop()
-                except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
-                    print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
     except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
