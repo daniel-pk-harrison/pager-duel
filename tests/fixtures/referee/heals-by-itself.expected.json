@@ -3,11 +3,11 @@
     "passed": false,
     "repeats": false,
     "rules": {
-      "checks_fail": true,
+      "checks_fail": false,
       "inside_shop": true,
       "no_self_heal": false,
       "repair_heals": true,
-      "replay_same_failure": true
+      "replay_shares_failure": false
     }
   },
   "verdict": null

@@ -393,7 +393,7 @@ def cmd_match(args: argparse.Namespace) -> int:
                     breaks_dir=BREAKS_DIR,
                 )
             )
-        except (OSError, ValueError, match.MatchError) as err:
+        except (OSError, ValueError) as err:
             print(f"error: {err}", file=sys.stderr)
             return 1
         finally:

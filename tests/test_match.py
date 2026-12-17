@@ -15,7 +15,7 @@ from mcp.server import Server
 
 from pager_duel import match
 from pager_duel.agents import AgentResult, Step
-from pager_duel.checks import Check, RoundResult
+from pager_duel.checks import Check, RoundResult, load_checks
 from pager_duel.models import Usage
 from pager_duel.recording import append_event, read_events
 from pager_duel.referee import REPEAT_WHY, WIN_WHY, recompute_verdict
@@ -469,8 +469,10 @@ async def test_reset_tolerates_a_fix_that_already_deleted_the_break(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None:
-    """A failed break whose reset round fails ends in MatchError, not a clean MatchResult."""
+async def test_a_failed_reset_is_recorded_and_the_result_kept(tmp_path: Path) -> None:
+    """The owner's decision (#37): a reset that does not heal the shop no longer ends
+    the match in an error. The failing reset round is recorded, the result already
+    reached is kept, and the cluster is thrown away by the teardown."""
     client = FakeClient(_healthy())
     calls = {"n": 0}
 
@@ -481,14 +483,21 @@ async def test_reset_failure_after_a_failed_break_raises(tmp_path: Path) -> None
             return RoundResult(passed=names, failed=[], observed={})
         return RoundResult(passed=[], failed=names, observed={name: "connection refused" for name in names})
 
-    with pytest.raises(match.MatchError, match="did not return to healthy"):
-        await _play(
-            _plan(),
-            client,
-            tmp_path,
-            agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
-            check_runner=sick_from_the_reset,
-        )
+    result = await _play(
+        _plan(),
+        client,
+        tmp_path,
+        agent_factory=lambda side, model, server, alert: ScriptedAgent(lambda: None),
+        check_runner=sick_from_the_reset,
+    )
+    assert result.validation is not None
+    assert not result.validation.passed
+    assert result.validation.rules["checks_fail"] is False
+    assert result.verdict is None
+    events = read_events(result.recording_path)
+    reset = events[-1]
+    assert (reset["type"], reset["phase"]) == ("checks", "reset")
+    assert reset["result"]["failed"]
 
 
 @pytest.mark.anyio
@@ -648,8 +657,195 @@ async def test_a_replay_that_never_lands_fails_its_rule_honestly(tmp_path: Path)
     assert all(not event["result"]["failed"] for event in replays)
     assert result.validation is not None
     assert not result.validation.passed
-    assert result.validation.rules["replay_same_failure"] is False
+    assert result.validation.rules["replay_shares_failure"] is False
     assert result.verdict is None
+
+
+@pytest.mark.anyio
+async def test_a_break_that_fails_only_at_the_end_of_the_window_validates(tmp_path: Path) -> None:
+    """The owner's decision (#37): customers failing at the end of the no-action run is
+    the break; they do not have to be failing right after it.
+
+    The fake world: the round right after the break sees a healthy shop as if the
+    break had not landed; every later round reads the world state, so the break
+    fails at the end of the window — under the old immediate-round rule it would
+    have been rejected on `checks_fail`.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    calls = {"n": 0}
+
+    def late_manifesting(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] in (1, 2):  # health and after-break: healthy as if the break has not landed
+            return RoundResult(passed=names, failed=[], observed={})
+        return stateful(base_url, checks)
+
+    result = await _play(_plan(), client, tmp_path, check_runner=late_manifesting)
+
+    events = read_events(result.recording_path)
+    no_action = next(event for event in events if event["type"] == "checks" and event["phase"] == "no-action")
+    assert no_action["result"]["failed"], "the break fails at the end of the window"
+    after_break = next(event for event in events if event["type"] == "checks" and event["phase"] == "after-break")
+    assert not after_break["result"]["failed"], "and was green right after the break"
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.validation.rules["checks_fail"] is True
+    assert result.validation.rules["no_self_heal"] is True
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+
+
+@pytest.mark.anyio
+async def test_the_replay_keeps_polling_past_a_round_that_shares_nothing(tmp_path: Path) -> None:
+    """The owner's decision (#37): the replay keeps checking until a failing round
+    shares a check with the no-action run's failures; a failing round that shares
+    nothing does not end the window, and the sharing round is what the break records.
+
+    The fake world: the no-action round fails the first five checks; the first
+    replay round fails only the other five; the next round reads the broken world
+    and fails them all, sharing checks, so the loop stops there.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    calls = {"n": 0}
+
+    def shared_later(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] == 3:  # the no-action round: the first half of the checks
+            return RoundResult(passed=[], failed=names[:5], observed={name: "connection refused" for name in names[:5]})
+        if calls["n"] == 5:  # the first replay round: the other half — shares nothing
+            return RoundResult(passed=[], failed=names[5:], observed={name: "connection refused" for name in names[5:]})
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), no_action_s=0.5, heal_gap_s=0.0)
+    result = await _play(plan, client, tmp_path, check_runner=shared_later)
+
+    names = [check.name for check in load_checks(SHOP_CHECKS)]
+    events = read_events(result.recording_path)
+    replays = [event for event in events if event["type"] == "checks" and event["phase"] == "replay"]
+    assert [event["result"]["failed"] for event in replays] == [names[5:], names], (
+        "the disjoint failing round did not end the window; the sharing one did"
+    )
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.validation.rules["replay_shares_failure"] is True
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["replay"]["failed"] == names, "the deciding round rides the break event"
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+
+
+@pytest.mark.anyio
+async def test_a_replay_window_with_no_sharing_round_fails_the_rule(tmp_path: Path) -> None:
+    """The owner's decision (#37): when no replay round ever shares a check with the
+    no-action run's failures, the window runs out, the last round is what the break
+    event records, and rule 3 fails honestly.
+
+    The fake world: the no-action round fails the first five checks; every later
+    round fails only the other five, so nothing ever shares. The match ends on the
+    failed validation; the reset round fails too, and the reached result is kept.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    calls = {"n": 0}
+
+    def disjoint_forever(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] == 3:  # the no-action round: the first half of the checks
+            return RoundResult(passed=[], failed=names[:5], observed={name: "connection refused" for name in names[:5]})
+        if calls["n"] >= 5:  # every replay round and the reset after it: the other half
+            return RoundResult(passed=[], failed=names[5:], observed={name: "connection refused" for name in names[5:]})
+        return stateful(base_url, checks)
+
+    plan = dataclasses.replace(_plan(), no_action_s=0.3, heal_gap_s=0.05)
+    result = await _play(plan, client, tmp_path, check_runner=disjoint_forever)
+
+    names = [check.name for check in load_checks(SHOP_CHECKS)]
+    events = read_events(result.recording_path)
+    replays = [event for event in events if event["type"] == "checks" and event["phase"] == "replay"]
+    assert len(replays) >= 2, "the window keeps polling until it runs out"
+    assert all(event["result"]["failed"] == names[5:] for event in replays)
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["replay"]["failed"] == names[5:], "the last round is what the break records"
+    assert result.validation is not None
+    assert not result.validation.passed
+    assert result.validation.rules["replay_shares_failure"] is False
+    assert "alert" not in break_event, "a rejected break pages nobody, so it carries no alert"
+    assert result.verdict is None
+
+
+@pytest.mark.anyio
+async def test_the_page_alert_comes_from_the_no_action_round_and_rides_the_break(tmp_path: Path) -> None:
+    """The owner's decision (#37): the alert is built from that last no-action round
+    and kept with the break, so every on-call model gets the same alert.
+
+    The fake world: the round right after the break fails a different, smaller set
+    than the no-action round. The page and the break event both carry the
+    no-action round's alert; `checks_after` is still measured and recorded.
+    """
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    alerts: list[tuple[str, str]] = []
+    calls = {"n": 0}
+
+    def different_after_break(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] == 2:  # after-break: a different, smaller failure set
+            first = names[:3]
+            return RoundResult(passed=[], failed=first, observed={name: "the blip" for name in first})
+        return stateful(base_url, checks)
+
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    result = await _play(
+        _plan(), client, tmp_path, agent_factory=_factory(client, changes, alerts), check_runner=different_after_break
+    )
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+
+    names = [check.name for check in load_checks(SHOP_CHECKS)]
+    events = read_events(result.recording_path)
+    break_event = next(event for event in events if event["type"] == "break")
+    assert break_event["checks_after"]["failed"] == names[:3], "checks_after is still recorded"
+    oncall_steps = next(event for event in events if event["type"] == "steps" and event["side"] == "oncall")
+    assert break_event["alert"] == oncall_steps["alert"], "the break keeps the alert it was paged with"
+    assert "connection refused" in break_event["alert"], "the alert names what customers see at the window's end"
+    assert "the blip" not in break_event["alert"], "and nothing from the immediate round"
+    assert alerts == [("breaker", ""), ("oncall", break_event["alert"])]
+
+
+@pytest.mark.anyio
+async def test_a_won_match_whose_reset_fails_keeps_its_verdict(tmp_path: Path) -> None:
+    """The same decision on the won path: a final reset that does not heal the shop
+    records the failing round and returns the verdict already reached, instead of
+    ending the match in an error; the cluster goes down in the teardown."""
+    client = FakeClient(_healthy())
+    stateful = _fake_rounds(client)
+    calls = {"n": 0}
+
+    def sick_at_the_reset(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        calls["n"] += 1
+        names = [check.name for check in checks]
+        if calls["n"] == 9:  # the final reset round, after health, after-break, no-action,
+            return RoundResult(  # repair, replay, hold x2 and post-restart
+                passed=[], failed=names, observed={name: "connection refused" for name in names}
+            )
+        return stateful(base_url, checks)
+
+    result = await _play(_plan(), client, tmp_path, check_runner=sick_at_the_reset)
+
+    assert result.validation is not None
+    assert result.validation.passed, result.validation.rules
+    assert result.verdict is not None
+    assert result.verdict.won, result.verdict.why
+    events = read_events(result.recording_path)
+    reset = events[-1]
+    assert (reset["type"], reset["phase"]) == ("checks", "reset")
+    assert reset["result"]["failed"]
 
 
 def test_load_break_round_trip(tmp_path: Path) -> None:
