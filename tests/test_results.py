@@ -161,11 +161,11 @@ def test_the_scripted_side_answering_scripted_passes_the_check(tmp_path: Path) -
 
 
 def test_every_committed_recording_answers_the_model_it_requested() -> None:
-    """The identity check over all twelve committed recordings: the eleven matches all answer
+    """The identity check over all eighteen committed recordings: the seventeen matches all answer
     with the model their match event requested — the scripted sides answer `scripted` — and the
     probe has no match event and is refused as it always was."""
     paths = sorted(Path("recordings").rglob("*.jsonl"))
-    assert len(paths) == 12
+    assert len(paths) == 18
     summarized = 0
     for path in paths:
         if not any(event.get("type") == "match" for event in read_events(path)):
@@ -175,7 +175,7 @@ def test_every_committed_recording_answers_the_model_it_requested() -> None:
             continue
         results.summarize_recording(path, Path("recordings"))
         summarized += 1
-    assert summarized == 11
+    assert summarized == 17
 
 
 def test_the_wilson_interval_stays_inside_zero_and_one() -> None:
@@ -219,9 +219,9 @@ def test_grid_counts_every_outcome() -> None:
 def test_summarize_recordings_walks_the_whole_recordings_directory() -> None:
     out = results.summarize_recordings(Path("recordings"))
     ids = [s.id for s in out]
-    # twelve committed recordings as of 2026-12-17: eleven matches and the probe,
+    # eighteen committed recordings as of 2026-12-17: seventeen matches and the probe,
     # which has no match event and must be skipped, not crash the walk:
-    assert len(out) == 11
+    assert len(out) == 17
     assert len(ids) == len(set(ids))
     assert "m1-first-match" in ids
     assert "probe-qwen4-breaker" not in ids
@@ -289,6 +289,6 @@ def test_render_tables_headers_one_group_per_group_alphabetically() -> None:
 
 def test_the_committed_recordings_group_by_their_directory() -> None:
     summaries = results.summarize_recordings(Path("recordings"))
-    assert len(summaries) == 11
+    assert len(summaries) == 17
     # the probe sits directly in recordings/ (the would-be `root` group) and is skipped
-    assert {s.group for s in summaries} == {"m1", "m2", "m3"}
+    assert {s.group for s in summaries} == {"dev", "m1", "m2", "m3"}
