@@ -1099,8 +1099,11 @@ def _patch_run_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(cli.cluster, "cluster_down", _noop)
 
 
-def _accepted_invention(recording: Path, *, stopped_by_budget: bool = False) -> match.Invention:
-    """One invented break that validated: what a resumed run replays instead of inventing again."""
+def _accepted_invention(
+    recording: Path, *, stopped_by_budget: bool = False, break_label: str = "free-0"
+) -> match.Invention:
+    """One invented break that validated: what a resumed run replays instead of inventing again.
+    `break_label` is the entry's own label — the real `invent_break` emits the event with it."""
     return match.Invention(
         diff=[
             {
@@ -1112,7 +1115,7 @@ def _accepted_invention(recording: Path, *, stopped_by_budget: bool = False) -> 
         ],
         alert="the frontend is not serving",
         validation=Validation(passed=True, rules={"checks_fail": True, "no_self_heal": True}, repeats=False),
-        event={"type": "break", "break": "free-0", "repeats": False},
+        event={"type": "break", "break": break_label, "repeats": False},
         repeats=False,
         recording=recording,
         stopped_by_budget=stopped_by_budget,
@@ -1823,7 +1826,7 @@ def test_a_repeated_free_entry_plays_again_under_its_own_label(monkeypatch: pyte
 
     async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
         invented.append(plan)
-        return _accepted_invention(cast("Path", kwargs["recording"]))
+        return _accepted_invention(cast("Path", kwargs["recording"]), break_label=cast("str", kwargs["break_label"]))
 
     async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
         return _match_result(cast("Path", kwargs["recording"]))
