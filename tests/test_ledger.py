@@ -389,6 +389,22 @@ def test_invalid_yaml_errors_naming_the_file(tmp_path: Path) -> None:
     assert str(path) in str(excinfo.value)
 
 
+def test_the_committed_pilot_plan_file_is_the_owner_grid() -> None:
+    """runs/pilot.yaml is the file the parked issue's command names, read straight from
+    the repo: the grid the owner plays — 20 free breaks cycling evenly across three
+    breaker models, every accepted break replayed by all three on-call models, the
+    joint $400 cap, the real shop, and recordings that land in their own group."""
+    plan = parse_run_plan(Path("runs/pilot.yaml"))
+    assert plan.breaks == ["free"] * 20
+    assert plan.breaker_models == ["qwen4-35b", "claude-opus-5-5", "claude-sonnet-5-5"]
+    assert plan.oncall_models == ["qwen4-35b", "claude-opus-5-5", "claude-sonnet-5-5"]
+    assert plan.cap_usd == 400
+    assert plan.shop == "real"
+    assert plan.cluster == "pager-duel"
+    assert plan.recordings_dir == Path("recordings/pilot")
+    assert plan.seen == []
+
+
 def test_break_key_is_stable_and_joins_into_the_match_key() -> None:
     """One invented break's identity: the break label and the breaker's model, a prefix of the match key."""
     assert break_key("disk-full", "qwen4-35b") == "disk-full|qwen4-35b"

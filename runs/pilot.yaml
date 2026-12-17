@@ -1,0 +1,49 @@
+# The pilot: the grid the owner plays once (milestone 5, task 4 of docs/plans/m5.md).
+# The owner starts it — no builder task or subagent runs the pilot or the final run
+# (north star section 9):
+#
+#     pager-duel run --plan runs/pilot.yaml --hosted
+#
+# Twenty `free` break entries cycle evenly across the three breaker models (seven,
+# seven, six entries), and every accepted break is replayed by all three on-call
+# models: at most 60 matches. The cap is the joint $400 shared across every hosted
+# run; the program checks the remaining budget before each match and reports what
+# is left. A stopped run resumes from this same file.
+#
+# Four-model variant: once issue #76's server is running, add gpt-oss-120b to both
+# lists (five entries per model, at most 80 matches) and pass --model-url naming
+# that server's address.
+breaks:
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+  - free
+breaker_models:
+  - qwen4-35b
+  - claude-opus-5-5
+  - claude-sonnet-5-5
+oncall_models:
+  - qwen4-35b
+  - claude-opus-5-5
+  - claude-sonnet-5-5
+cap_usd: 400
+shop: real
+cluster: pager-duel
+recordings_dir: recordings/pilot
+seen: []
