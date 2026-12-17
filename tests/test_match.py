@@ -1271,3 +1271,47 @@ async def test_a_budget_stopped_breaker_stops_the_invention(tmp_path: Path) -> N
     steps_events = [event for event in events if event["type"] == "steps"]
     assert [(event["side"], event["stopped_by"]) for event in steps_events] == [("breaker", "budget")]
     assert steps_events[0]["steps"][0]["cost_usd"] == 0.01, "the partial step keeps its spend"
+
+
+@pytest.mark.anyio
+async def test_a_shop_that_never_warmed_up_invents_nothing(tmp_path: Path) -> None:
+    """The warm-up never passes: the Invention carries the same shape as a budget stop's minus
+    the stop — no diff, no alert, a failed validation with no rules, no break event — and the
+    recording holds the failed health round and nothing after it. The run engine tells "no break
+    invented" from "break invented" by this shape, so it is pinned here."""
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    def failing_round(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[], failed=[check.name for check in checks], observed={})
+
+    def never_played(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("the breaker is never played when the shop never warmed up")
+
+    invention = await match.invent_break(
+        _free_plan(),
+        break_label="free",
+        recording=tmp_path / "invention.jsonl",
+        agent_factory=never_played,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=failing_round,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert invention.stopped_by_budget is False
+    assert invention.diff == []
+    assert invention.alert is None
+    assert invention.repeats is False
+    assert invention.validation.passed is False
+    assert invention.validation.rules == {}
+    assert invention.event is None
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(invention.recording)
+    # schema, match, health: the breaker is never played, so nothing follows the failed health round.
+    assert " ".join(event["type"] for event in events) == "schema match health"
+    assert next(event for event in events if event["type"] == "health")["passed"] is False
+    assert not [event for event in events if event["type"] == "steps"]
+    assert not [event for event in events if event["type"] == "break"]
+    assert not [event for event in events if event["type"] == "verdict"]
