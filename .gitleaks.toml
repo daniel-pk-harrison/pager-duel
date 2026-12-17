@@ -1,0 +1,14 @@
+# gitleaks configuration, read automatically by the pre-commit hook and by CI.
+#
+# One narrow allowlist, nothing else. The shop's real deployment pulls the
+# public image ghcr.io/valkey-io/valkey:<tag>; the name ends in "key", so
+# gitleaks' generic-api-key rule reads the version tag after the colon as a
+# secret. The recordings that hold it carry real pod specs from the shop
+# install. CI's history scan (`gitleaks git`) has never flagged these strings
+# across the repo's whole history; only the staged-file scan does. The
+# allowlist matches the image tag and nothing else — every other pattern,
+# including real credentials, still fails closed.
+
+[allowlist]
+description = "valkey image tags in shop recordings (false positive: the name ends in 'key')"
+regexes = ['''valkey:[0-9][0-9a-zA-Z.\-]*''']
