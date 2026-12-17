@@ -56,6 +56,7 @@ from pager_duel.models import (
     LocalOpenAIAdapter,
     ModelAdapter,
     ModelCallError,
+    ModelIdentityError,
     ModelSpec,
     Usage,
     resolve_model,
@@ -88,6 +89,12 @@ FRONTEND_SERVICE = "frontend"
 FRONTEND_PORT = 8000
 SCRIPTED_BREAKER = "scripted"
 """The breaker side of a scripted match is the break script, not a model."""
+
+PREFLIGHT_PROMPT = "Reply with OK"
+"""The one small user message the identity preflight sends each distinct local model (issue #87)."""
+
+PREFLIGHT_TIMEOUT_S = 30.0
+"""The probe's own HTTP timeout: a wrong or unreachable server must cost seconds, not the match's 300 s."""
 
 REPO_ROOT = cluster.REPO_ROOT
 SHOP_CHECKS = REPO_ROOT / "shop" / "standin" / "checks.json"
@@ -149,6 +156,34 @@ def _adapter_for(name: str, model_url: str | None, ring: KeyRing | None, budget:
             raise ValueError(f"{name} needs --model-url naming the owner-started model server's address")
         return LocalOpenAIAdapter(model_url, name)
     return LocalOpenAIAdapter(LOCAL_MODEL_URL, name)
+
+
+def _preflight_local_models(names: Sequence[str], model_url: str | None) -> None:
+    """One small call per distinct local model the plan will use, before any cluster exists (issue #87).
+
+    A local server that answers as a different model than asked would otherwise play the whole
+    match under the wrong name; the probe surfaces that — or a server that cannot answer at all —
+    in seconds. The scripted breaker is skipped (it is not a model) and hosted models are not
+    probed here: their identity is checked on every call and their spend is the ring's. The probe
+    call is not recorded. A failed probe is a `SystemExit` naming the model and the server.
+    """
+    probed: set[tuple[str, str]] = set()
+    for name in names:
+        if name == SCRIPTED_BREAKER or resolve_model(name).hosted:
+            continue
+        url = model_url if name == SECOND_LOCAL_MODEL else LOCAL_MODEL_URL
+        if url is None:
+            raise SystemExit(f"{name} needs --model-url naming the owner-started model server's address")
+        if (url, name) in probed:
+            continue
+        probed.add((url, name))
+        adapter = LocalOpenAIAdapter(url, name, timeout_s=PREFLIGHT_TIMEOUT_S)
+        try:
+            adapter.complete([{"role": "user", "content": PREFLIGHT_PROMPT}], [])
+        except ModelIdentityError as err:
+            raise SystemExit(f"{err} The match stops here, before any cluster is created.") from err
+        except ModelCallError as err:
+            raise SystemExit(f"the preflight call to {name} at {url} failed: {err}") from err
 
 
 def require_cluster_name(name: str) -> str:
@@ -607,6 +642,10 @@ def cmd_match(args: argparse.Namespace) -> int:
                 breaks_dir=BREAKS_DIR,
             )
 
+        # The identity preflight (issue #87): one small call per distinct local model the match
+        # will use, before _play_one brings a cluster up — a wrong server costs seconds here.
+        _preflight_local_models([breaker_model, oncall_spec.name], args.model_url)
+
         try:
             result = _play_one(
                 name=name,
@@ -616,7 +655,7 @@ def cmd_match(args: argparse.Namespace) -> int:
                 make_factory=make_factory,
                 play=play,
             )
-        except (ModelCallError, OSError, ValueError) as err:
+        except (ModelCallError, ModelIdentityError, OSError, ValueError) as err:
             # Every hosted key failing surfaces here as a clean error: the run pauses with an
             # error, never skips a match silently, and no key material ever reaches this line.
             print(f"error: {err}", file=sys.stderr)
@@ -913,10 +952,10 @@ def _run_one_match(
             make_factory=make_factory,
             play=play,
         )
-    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
-        # Every hosted key failing, and every cluster-lifecycle failure, surfaces here as a
-        # clean error: the match is marked interrupted, the run stops, and no key material
-        # ever reaches this line.
+    except (ModelCallError, ModelIdentityError, OSError, ValueError, RuntimeError) as err:
+        # Every hosted key failing, a wrong-model answer, and every cluster-lifecycle failure,
+        # surfaces here as a clean error: the match is marked interrupted, the run stops, and no
+        # key material ever reaches this line.
         ctx.run_ledger.mark_interrupted(key)
         print(f"error: {err}", file=sys.stderr)
         return "stop"
@@ -982,7 +1021,7 @@ def _get_invention(ctx: _RunContext, entry: _Entry, invention_recording: Path) -
             make_factory=make_factory,
             play=play,
         )
-    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
+    except (ModelCallError, ModelIdentityError, OSError, ValueError, RuntimeError) as err:
         ctx.run_ledger.mark_interrupted(key)
         print(f"error: {err}", file=sys.stderr)
         return None, "stop"
@@ -1202,6 +1241,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         _guard_plan_identity(run_ledger, run_id, args.plan)
         budget, ring = _hosted_budget(run_plan, entries)
         ctx = _RunContext(args, run_plan, run_ledger, budget, ring, kubeconfig, name)
+        # The identity preflight (issue #87): one small call per distinct local model the plan
+        # will use, before the first cluster rises — a wrong server costs seconds here.
+        _preflight_local_models([*run_plan.breaker_models, *run_plan.oncall_models], args.model_url)
         for entry, entry_recordings in zip(entries, recordings, strict=True):
             outcome = _run_entry(entry, ctx, entry_recordings)
             if outcome == "pause":

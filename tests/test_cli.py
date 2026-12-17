@@ -1,11 +1,14 @@
 """The CLI surface without a cluster: parsing, defaults and the probe-breaker refusals."""
 
 import hashlib
+import json
 import socket
 import subprocess
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -16,7 +19,7 @@ from mcp.server import Server
 from pager_duel import cli, match, results
 from pager_duel.checks import Check, Expect
 from pager_duel.ledger import BudgetLedger, RunLedger, break_key, match_key
-from pager_duel.models import KNOWN_MODELS, ModelAdapter, ModelCallError
+from pager_duel.models import KNOWN_MODELS, ModelAdapter, ModelCallError, ModelIdentityError
 from pager_duel.recording import append_event
 from pager_duel.referee import Validation
 
@@ -64,7 +67,9 @@ def _no_manifests(*_args: object, **_kwargs: object) -> dict[str, object]:
 
 
 def _patch_match_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Patch everything cmd_match touches before play_match, so a test drives the wiring without a cluster."""
+    """Patch everything cmd_match touches before play_match, so a test drives the wiring without a cluster.
+    The identity preflight is stubbed here: these tests drive the wiring, not the probe (the
+    preflight's own tests below drive it against a fake model server)."""
     (tmp_path / "standin-wrong-port.json").write_text("{}")
     monkeypatch.setattr(cli, "BREAKS_DIR", tmp_path)
     monkeypatch.setattr(cli.match, "load_break", _noop)
@@ -74,6 +79,7 @@ def _patch_match_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
     monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
     monkeypatch.setattr(cli, "capture", _no_manifests)
+    monkeypatch.setattr(cli, "_preflight_local_models", _noop)
 
 
 def test_the_stand_in_match_constructs_no_monitoring_reader(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -178,6 +184,7 @@ def test_omitting_break_plays_a_free_match_with_the_local_model(
     monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
     monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
     monkeypatch.setattr(cli, "capture", _no_manifests)
+    monkeypatch.setattr(cli, "_preflight_local_models", _noop)
 
     def no_script_load(*args: object, **kwargs: object) -> None:
         pytest.fail("a free match loaded a break script")
@@ -245,6 +252,7 @@ def test_the_breaker_agent_gets_the_seeded_fingerprints_and_the_plan_limits(
     monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
     monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
     monkeypatch.setattr(cli, "capture", _no_manifests)
+    monkeypatch.setattr(cli, "_preflight_local_models", _noop)
 
     plans: list[match.MatchPlan] = []
     factories: list[match.AgentFactory] = []
@@ -306,6 +314,145 @@ def _recorder(calls: list[tuple[str, ...]]) -> Callable[..., None]:
         calls.append(args)
 
     return record
+
+
+# --- the model identity preflight (issue #87) -------------------------------------------------
+
+
+PROBE_SCRIPTED: list[dict[str, Any]] = []
+PROBE_REQUESTS: list[dict[str, Any]] = []
+
+
+class _ProbeHandler(BaseHTTPRequestHandler):
+    """Serves one scripted chat-completion body per request and records what arrived."""
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length))
+        PROBE_REQUESTS.append(body)
+        payload = PROBE_SCRIPTED.pop(0) if PROBE_SCRIPTED else {"choices": [{"message": {"content": "OK"}}]}
+        encoded = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Keep the fake server quiet."""
+
+
+@pytest.fixture
+def fake_model_server() -> Iterator[str]:
+    """A loopback model server whose chat-completion answers the test scripts; stops when the test ends.
+    The same pattern as tests/test_models.py's `fake_server`: no test ever probes the real port."""
+    PROBE_SCRIPTED.clear()
+    PROBE_REQUESTS.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def _never_cluster(*_args: object, **_kwargs: object) -> None:
+    pytest.fail("a cluster command ran even though the identity preflight should have stopped the match")
+
+
+def _patch_no_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every cluster touchpoint fails the test if it runs: the preflight tests prove the probe
+    stops the match before any of them."""
+    monkeypatch.setattr(cli.cluster, "cluster_up", _never_cluster)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _never_cluster)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _never_cluster)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _never_cluster)
+    monkeypatch.setattr(cli.cluster, "cluster_down", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _never_cluster)
+    monkeypatch.setattr(cli, "capture", _never_cluster)
+
+
+def test_a_local_model_answering_the_wrong_name_stops_the_match_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, fake_model_server: str
+) -> None:
+    """Issue #87: a server that answers as a different model than asked is stopped by the
+    preflight probe in seconds — a `SystemExit` naming the model and the server — before the
+    cluster factory is ever called, and the probe is not retried."""
+    monkeypatch.setattr(cli, "LOCAL_MODEL_URL", fake_model_server)
+    _patch_no_cluster(monkeypatch)
+    PROBE_SCRIPTED.append({"choices": [{"message": {"content": "OK"}}], "model": "qwen4-35b-20260101"})
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"])
+    message = str(raised.value)
+    assert "qwen4-35b-20260101" in message, "the error names the model that answered"
+    assert "qwen4-35b" in message, "the error names the requested model"
+    assert fake_model_server in message, "the error names the server"
+    assert len(PROBE_REQUESTS) == 1, "the identity error is not retried: exactly one probe was made"
+
+
+def test_the_preflight_probe_lets_a_correct_local_model_play(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_model_server: str
+) -> None:
+    """With a correct fake server the probe passes and the match proceeds: the probe is one
+    small call through the match's own adapter, and it is not recorded."""
+    (tmp_path / "standin-wrong-port.json").write_text("{}")
+    monkeypatch.setattr(cli, "BREAKS_DIR", tmp_path)
+    monkeypatch.setattr(cli.match, "load_break", _noop)
+    monkeypatch.setattr(cli.cluster, "cluster_up", _noop)
+    monkeypatch.setattr(cli.cluster, "install_stand_in", _noop)
+    monkeypatch.setattr(cli.cluster, "wait_ready", _noop)
+    monkeypatch.setattr(cli.cluster, "create_agent_rbac", _noop)
+    monkeypatch.setattr(cli.cluster, "cluster_down", _noop)
+    monkeypatch.setattr(cli.kubeclient, "build_clients", _no_clients)
+    monkeypatch.setattr(cli, "capture", _no_manifests)
+    monkeypatch.setattr(cli, "LOCAL_MODEL_URL", fake_model_server)
+
+    async def stand_in_match(*args: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(recording_path="recording.jsonl", verdict=None, validation=None, stopped_by_budget=False)
+
+    monkeypatch.setattr(cli.match, "play_match", stand_in_match)
+    PROBE_SCRIPTED.append({"choices": [{"message": {"content": "OK"}}], "model": "qwen4-35b"})
+    assert cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"]) == 0
+    assert len(PROBE_REQUESTS) == 1, "one probe call"
+    assert PROBE_REQUESTS[0]["model"] == "qwen4-35b"
+    assert PROBE_REQUESTS[0]["messages"] == [{"role": "user", "content": cli.PREFLIGHT_PROMPT}]
+
+
+def test_a_run_whose_local_model_answers_the_wrong_name_stops_before_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_model_server: str
+) -> None:
+    """The run command probes before its first cluster rises, exactly as the match command does."""
+    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
+    _patch_no_cluster(monkeypatch)
+    monkeypatch.setattr(cli, "LOCAL_MODEL_URL", fake_model_server)
+    PROBE_SCRIPTED.append({"choices": [{"message": {"content": "OK"}}], "model": "some-other-model"})
+    plan_path = _write_run_plan(tmp_path, breaks=["free"])
+    with pytest.raises(SystemExit, match="some-other-model"):
+        cli.main(["run", "--plan", str(plan_path)])
+    assert len(PROBE_REQUESTS) == 1, "exactly one probe was made"
+
+
+def test_a_match_that_answers_the_wrong_model_exits_with_a_clean_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Issue #87: an identity error mid-match is a clean error and exit 1 — never a traceback,
+    and no verdict, so it can never count as a loss or a refusal."""
+    _patch_match_lifecycle(monkeypatch, tmp_path)
+
+    async def wrong_model_match(plan: match.MatchPlan, **kwargs: object) -> SimpleNamespace:
+        raise ModelIdentityError(
+            "the local model server at http://127.0.0.1:1 answered as 'qwen4-35b-20260101', "
+            "but the match asked for 'qwen4-35b': the wrong model is answering"
+        )
+
+    monkeypatch.setattr(cli.match, "play_match", wrong_model_match)
+    code = cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--keep"])
+    assert code == 1
+    out = capsys.readouterr()
+    assert "error: the local model server" in out.err
+    assert "verdict" not in out.out
 
 
 def test_a_hosted_on_call_without_the_hosted_flag_is_refused_before_the_cluster(
@@ -741,6 +888,7 @@ def test_match_tears_down_by_name_even_when_startup_is_interrupted(
 
     monkeypatch.setattr(cli.cluster, "cluster_up", interrupt)
     monkeypatch.setattr(cli.cluster, "cluster_down", record)
+    monkeypatch.setattr(cli, "_preflight_local_models", _noop)
     kubeconfig = tmp_path / "kubeconfig"
     with pytest.raises(KeyboardInterrupt):
         cli.main(["match", "--break", "standin-wrong-port", "--on-call", "qwen4-35b", "--kubeconfig", str(kubeconfig)])
@@ -1065,14 +1213,19 @@ def test_an_interrupted_replay_replays_with_the_same_break(monkeypatch: pytest.M
         ledger.close()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [ModelCallError("every hosted key failed"), ModelIdentityError("the wrong model is answering")],
+    ids=["call-error", "identity-error"],
+)
 def test_a_match_that_raises_is_marked_interrupted_and_stops_the_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], error: Exception
 ) -> None:
     _patch_run_lifecycle(monkeypatch, tmp_path)
     plan_path = _write_run_plan(tmp_path, breaks=["free"])
 
     async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
-        raise ModelCallError("every hosted key failed")
+        raise error
 
     replays: list[dict[str, object]] = []
 
@@ -1086,11 +1239,41 @@ def test_a_match_that_raises_is_marked_interrupted_and_stops_the_run(
     assert cli.main(["run", "--plan", str(plan_path)]) == 1
     assert replays == [], "the entry's on-call matches are not played after a stopped run"
     err = capsys.readouterr().err
-    assert "error: every hosted key failed" in err
+    assert f"error: {error}" in err
 
     ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
     try:
         assert ledger.status(break_key("free-0", cli.LOCAL_MODEL)) == "interrupted"
+    finally:
+        ledger.close()
+
+
+def test_an_identity_error_in_a_replayed_match_marks_it_interrupted_and_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The identity error's clean stop covers the replay path too: the match is marked
+    interrupted, the run stops with exit 1, and no key material or traceback escapes."""
+    _patch_run_lifecycle(monkeypatch, tmp_path)
+    plan_path = _write_run_plan(tmp_path, breaks=["free"])
+
+    async def fake_invent(plan: match.MatchPlan, **kwargs: object) -> match.Invention:
+        return _accepted_invention(cast("Path", kwargs["recording"]))
+
+    async def fake_replay(plan: match.MatchPlan, **kwargs: object) -> match.MatchResult:
+        raise ModelIdentityError(
+            "the local model server at http://127.0.0.1:1 answered as 'qwen4-35b', "
+            "but the match asked for 'gpt-oss-120b': the wrong model is answering"
+        )
+
+    monkeypatch.setattr(cli.match, "invent_break", fake_invent)
+    monkeypatch.setattr(cli.match, "play_replayed_match", fake_replay)
+
+    assert cli.main(["run", "--plan", str(plan_path)]) == 1
+    assert "error: the local model server" in capsys.readouterr().err
+
+    ledger = RunLedger(tmp_path / ".runs" / plan_path.stem / "state.db")
+    try:
+        assert ledger.status(match_key("free-0", cli.LOCAL_MODEL, cli.LOCAL_MODEL)) == "interrupted"
     finally:
         ledger.close()
 
