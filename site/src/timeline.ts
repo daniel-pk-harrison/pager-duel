@@ -43,6 +43,16 @@ export function stepsForSide(events: RecordingEvent[], side: "breaker" | "oncall
 export function outcomeOf(events: RecordingEvent[]): Outcome {
   const verdict = verdictOf(events);
   if (verdict !== null) return verdict.won ? "won" : "lost";
-  const refused = events.some((event) => event.type === "break" && event.validation.passed === false);
+  // Mirrors `_classify`'s isinstance guard: a break whose `validation` is missing or not an
+  // object was never a refused break — the match is abandoned, and the page must not crash.
+  const refused = events.some((event) => {
+    if (event.type !== "break") return false;
+    const validation: unknown = event.validation;
+    return (
+      typeof validation === "object" &&
+      validation !== null &&
+      (validation as { passed?: unknown }).passed === false
+    );
+  });
   return refused ? "refused" : "abandoned";
 }

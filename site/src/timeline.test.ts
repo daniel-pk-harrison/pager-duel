@@ -153,6 +153,15 @@ describe("outcomeOf", () => {
     expect(outcomeOf(abandoned)).toBe("abandoned");
   });
 
+  it("classifies a break with no validation key as abandoned instead of crashing", () => {
+    // results.py guards with isinstance(validation, dict) and calls this abandoned; the
+    // mirror must not throw on data a future writer got wrong.
+    const broken = { ...breakEvent(), validation: undefined } as unknown as BreakEvent;
+    const events: RecordingEvent[] = [matchEvent(), broken];
+
+    expect(outcomeOf(events)).toBe("abandoned");
+  });
+
   it("lets a verdict outrank a refused break", () => {
     const events: RecordingEvent[] = [
       matchEvent(),
