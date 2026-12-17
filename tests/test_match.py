@@ -1346,9 +1346,10 @@ async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_al
     assert down == ["down"]
 
     events = read_events(result.recording_path)
-    # schema, match, health, break, steps, checks x3 (hold x2 and post-restart), verdict, checks.
+    # schema, match, health, break, manifest checks, steps, checks x3 (hold x2 and
+    # post-restart), verdict, checks.
     assert " ".join(event["type"] for event in events) == (
-        "schema match health break steps checks checks checks verdict checks"
+        "schema match health break checks steps checks checks checks verdict checks"
     )
     assert events[1]["break"] == "free"
     break_event = next(event for event in events if event["type"] == "break")
@@ -1358,6 +1359,110 @@ async def test_a_replayed_match_applies_the_accepted_break_and_pages_with_its_al
     assert oncall_steps["alert"] == invention.alert
     verdict_event = next(event for event in events if event["type"] == "verdict")
     assert verdict_event["won"] is True
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_whose_break_never_manifests_pages_nobody(tmp_path: Path) -> None:
+    """The accepted break is applied but never shows on the replayed shop (#67): the manifest
+    window ends without a round failing a check the invention's break failed, so nobody is
+    paged — the result carries no validation and no verdict, and the recording holds the
+    break copy, the manifest round, and nothing after them."""
+    invention = await _accepted_invention(tmp_path, name="unmanifested")
+    client = FakeClient(_healthy())
+    down: list[str] = []
+
+    def healthy_forever(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        return RoundResult(passed=[check.name for check in checks], failed=[], observed={})
+
+    def never_paged(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("nobody is paged for a break that never showed")
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=never_paged,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=healthy_forever,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert result.validation is None
+    assert result.verdict is None
+    assert result.stopped_by_budget is False
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(result.recording_path)
+    # schema, match, health, break, checks: the one manifest round saw a healthy shop.
+    assert " ".join(event["type"] for event in events) == "schema match health break checks"
+    manifest = next(event for event in events if event["type"] == "checks")
+    assert manifest["phase"] == "manifest"
+    assert manifest["result"]["failed"] == []
+    assert not [event for event in events if event["type"] == "steps"]
+    assert not [event for event in events if event["type"] == "verdict"]
+
+
+@pytest.mark.anyio
+async def test_a_replayed_match_ignores_a_failing_round_that_shares_no_check(tmp_path: Path) -> None:
+    """The #37 nuance in the replay's gate: a manifest round failing checks the invention's
+    no-action run never failed does not confirm the break — the window ends, the round is
+    recorded, and nobody is paged. The invention is built by hand because this test pins the
+    gate, not the invention flow: a real invention's no-action set is every check the fake
+    shop fails, so no failing round could ever be disjoint from it."""
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    invention = match.Invention(
+        diff=changes,
+        alert="the invention's page",
+        validation=match.Validation(passed=True, rules={"checks_fail": True}, repeats=False),
+        event={
+            "type": "break",
+            "break": "free",
+            "no_action_run": {"passed": [], "failed": ["a-check-the-break-never-failed"], "observed": {}},
+        },
+        repeats=False,
+        recording=tmp_path / "handmade.jsonl",
+    )
+    client = FakeClient(_healthy())
+    down: list[str] = []
+    broken_check: list[str] = []
+
+    def broken_on_one_check(base_url: str, checks: tuple[Check, ...]) -> RoundResult:
+        """Healthy while the shop is; once the break is applied, fails one real check that the
+        invention's no-action run never failed: the shop broke in a way the invention never
+        measured."""
+        service = client.get("Service", NS, "frontend")
+        names = [check.name for check in checks]
+        if service is not None and service["spec"]["ports"][0]["targetPort"] == 8000:
+            return RoundResult(passed=names, failed=[], observed={})
+        broken_check.append(names[-1])
+        return RoundResult(passed=[], failed=[names[-1]], observed={names[-1]: "connection refused"})
+
+    def never_paged(side: str, model: str, server: Server[Any], alert: str) -> ScriptedAgent:
+        raise AssertionError("nobody is paged for a break that never showed the invention's failure")
+
+    result = await match.play_replayed_match(
+        _free_plan(),
+        recording=tmp_path / "replay.jsonl",
+        invention=invention,
+        agent_factory=never_paged,
+        kubeconfig=KUBECONFIG,
+        client_factory=lambda: (client, client),
+        check_runner=broken_on_one_check,
+        teardown=lambda: down.append("down"),
+    )
+
+    assert result.validation is None
+    assert result.verdict is None
+    assert result.stopped_by_budget is False
+    assert down == ["down"], "the cluster comes down in the finally"
+
+    events = read_events(result.recording_path)
+    # schema, match, health, break, checks: the one manifest round failed a disjoint check.
+    assert " ".join(event["type"] for event in events) == "schema match health break checks"
+    manifest = next(event for event in events if event["type"] == "checks")
+    assert manifest["phase"] == "manifest"
+    assert manifest["result"]["failed"] == broken_check
 
 
 @pytest.mark.anyio
