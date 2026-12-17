@@ -15,9 +15,9 @@ import pytest
 from mcp.server import Server
 
 from pager_duel import match
-from pager_duel.agents import AgentResult, Step
+from pager_duel.agents import AgentResult, BreakerAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks
-from pager_duel.models import Usage
+from pager_duel.models import ModelIdentityError, StepResult, ToolCall, Usage
 from pager_duel.recording import append_event, read_events
 from pager_duel.referee import REPEAT_WHY, WIN_WHY, recompute_verdict
 from pager_duel.snapshot import apply_diff, invert_diff
@@ -427,6 +427,62 @@ async def test_cluster_teardown_runs_on_failure(tmp_path: Path) -> None:
     calls.clear()
     await play(keep_cluster=True)
     assert calls == []
+
+
+class _WrongModelAdapter:
+    """A fake adapter: the first call answers with one tool call; the second call names a
+    different model than asked, which the real adapters answer with a `ModelIdentityError`."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[Any], *, model: str | None = None) -> StepResult:
+        self.calls += 1
+        if self.calls == 1:
+            return StepResult(
+                text=None,
+                tool_calls=[ToolCall(id="call_1", name="k8s_get", arguments={"kind": "Service", "name": "frontend"})],
+                usage=Usage(input_tokens=10, output_tokens=5),
+                latency_s=0.01,
+                model=model or "fake-breaker",
+            )
+        raise ModelIdentityError(
+            "the local model server at http://127.0.0.1:1 answered as 'qwen4-35b', "
+            "but the match asked for 'fake-breaker': the wrong model is answering"
+        )
+
+
+@pytest.mark.anyio
+async def test_an_identity_error_mid_match_stops_the_match_with_the_cluster_down_and_no_verdict(
+    tmp_path: Path,
+) -> None:
+    """Issue #87: a wrong-model answer propagates out of the agent loop and `play_match` — not
+    retried, not recorded as a step, and no verdict — while the cluster comes down in the
+    `finally` like every other exit. The partial recording holds no verdict event, so the
+    results classify it abandoned: neither a loss nor a refusal."""
+    client = FakeClient(_healthy())
+    changes = match.load_break("standin-wrong-port", BREAKS)
+    down: list[str] = []
+
+    def factory(side: str, model: str, server: Server[Any], alert: str) -> match.MatchAgent:
+        if side == "breaker":
+            return BreakerAgent(_WrongModelAdapter(), server, fingerprints_seen=[], max_steps=4)
+        return ScriptedAgent(lambda: apply_diff(client, NS, invert_diff(changes)))
+
+    with pytest.raises(ModelIdentityError):
+        await _play(
+            _plan(),
+            client,
+            tmp_path,
+            agent_factory=factory,
+            teardown=lambda: down.append("down"),
+        )
+    assert down == ["down"], "the cluster comes down on every exit"
+    recording = next(tmp_path.glob("*.jsonl"))
+    events = read_events(recording)
+    assert [event["type"] for event in events] == ["schema", "match", "health"]
+    assert not [event for event in events if event["type"] == "steps"], "the wrong answer is not a step"
+    assert not [event for event in events if event["type"] == "verdict"], "no verdict: never a loss or a refusal"
 
 
 @pytest.mark.anyio

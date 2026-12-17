@@ -29,7 +29,7 @@ import operator
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -37,7 +37,7 @@ from mcp import Client
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent
 
-from pager_duel.models import BudgetExhausted, ModelAdapter, StepResult, ToolCall, ToolSpec, Usage
+from pager_duel.models import BudgetExhausted, ModelAdapter, ModelIdentityError, StepResult, ToolCall, ToolSpec, Usage
 
 type StoppedBy = Literal["done", "step-limit", "time-limit", "refusal", "budget"]
 
@@ -175,6 +175,20 @@ async def _tool_specs(client: Client) -> list[ToolSpec]:
     ]
 
 
+def _identity_in(error: BaseException) -> ModelIdentityError | None:
+    """The `ModelIdentityError` inside an exception group, at any depth, or `None`: the task groups
+    around the graph and the MCP client bury it, and the match must stop with its bare message."""
+    if isinstance(error, ModelIdentityError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        group = cast("BaseExceptionGroup[BaseException]", error)
+        for sub in group.exceptions:
+            found = _identity_in(sub)
+            if found is not None:
+                return found
+    return None
+
+
 class _Loop:
     """The shared loop both agents are: one LangGraph graph, built per run over one in-process MCP client."""
 
@@ -200,11 +214,28 @@ class _Loop:
         self._clock = clock
 
     async def run(self) -> AgentResult:
+        try:
+            final = await self._run_graph()
+        except ExceptionGroup as group:
+            # The graph runs its nodes in a task group and the MCP client's exit stack adds
+            # another, so an identity error surfaces inside groups. It must reach play_match
+            # bare: the match stops with the error's message, never a traceback of groups
+            # (issue #87). Any other group is re-raised as it was raised.
+            identity = _identity_in(group)
+            if identity is not None:
+                raise identity from None
+            raise
+        stopped = final["stopped_by"]
+        if stopped is None:
+            raise RuntimeError("the agent loop ended without a stop reason")
+        return AgentResult(steps=list(final["steps"]), stopped_by=stopped)
+
+    async def _run_graph(self) -> _State:
         async with Client(self._server) as client:
             specs = await _tool_specs(client)
             started = self._clock()
             graph = self._graph(client, specs, started)
-            final = await graph.ainvoke(
+            return await graph.ainvoke(
                 {
                     "messages": [
                         {"role": "system", "content": self._system},
@@ -218,10 +249,6 @@ class _Loop:
                 # Every cycle is a model node plus a tool node; the limit checks stop the loop first.
                 {"recursion_limit": 2 * self._max_steps + 4},
             )
-        stopped = final["stopped_by"]
-        if stopped is None:
-            raise RuntimeError("the agent loop ended without a stop reason")
-        return AgentResult(steps=list(final["steps"]), stopped_by=stopped)
 
     def _graph(self, client: Client, specs: list[ToolSpec], started: float) -> CompiledStateGraph[_State]:
         adapter = self._adapter

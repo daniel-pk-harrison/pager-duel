@@ -45,6 +45,15 @@ class ModelCallError(Exception):
     """The model server did not answer the call: a 4xx, or retries exhausted, a timeout or a bad body."""
 
 
+class ModelIdentityError(Exception):
+    """The server answered as a different model than the one the match asked for (issue #87):
+    the wrong model is answering, so the match stops.
+
+    Deliberately not a `ModelCallError`: the agent loop must never be able to take it as a
+    step-level failure to retry, record or stop on.
+    """
+
+
 class HostedKeyError(ModelCallError):
     """A hosted sign-in or credit failure: the key ring answers it by switching to the next key."""
 
@@ -218,7 +227,8 @@ class LocalOpenAIAdapter:
     def complete(
         self, messages: list[dict[str, Any]], tools: list[ToolSpec], *, model: str | None = None
     ) -> StepResult:
-        """One chat completion, retried per the project's retry rule; raises `ModelCallError` when it cannot answer."""
+        """One chat completion, retried per the project's retry rule; raises `ModelCallError` when it
+        cannot answer and `ModelIdentityError` when the server answers as a different model than asked."""
         requested = model or self.model
         body: dict[str, Any] = {"model": requested, "messages": messages, "stream": False}
         if tools:
@@ -232,6 +242,13 @@ class LocalOpenAIAdapter:
         started = time.perf_counter()
         response = self._post_with_retries(body)
         text, tool_calls, usage, answered = _parse_completion(response)
+        # Issue #87: a server that answers as a different model than asked would play the match
+        # under the wrong name; the mismatch stops the match, outside the retry loop and never a step.
+        if answered is not None and answered != requested:
+            raise ModelIdentityError(
+                f"the local model server at {self.base_url} answered as {answered!r}, "
+                f"but the match asked for {requested!r}: the wrong model is answering"
+            )
         return StepResult(
             text=text,
             tool_calls=tool_calls,
@@ -522,7 +539,8 @@ class HostedAnthropicAdapter:
     def complete(
         self, messages: list[dict[str, Any]], tools: list[ToolSpec], *, model: str | None = None
     ) -> StepResult:
-        """One Messages call, retried per the project's retry rule; raises `ModelCallError` when it cannot answer."""
+        """One Messages call, retried per the project's retry rule; raises `ModelCallError` when it
+        cannot answer and `ModelIdentityError` when the server answers as a different model than asked."""
         requested = model or self.model
         price = _price_for(requested)
         system, converted = _to_anthropic(messages)
@@ -544,6 +562,14 @@ class HostedAnthropicAdapter:
         text, tool_calls, usage, answered, stop_reason = _parse_message(response, price)
         if self.budget is not None and usage.cost_usd is not None:
             self.budget.commit(usage.cost_usd, model=requested)
+        # Issue #87: the money for an answer that bills has already left the account, so the
+        # commit above runs before the identity raise — the ledger tells the truth, and the
+        # mismatch still stops the match, outside the retry loop and never a step.
+        if answered is not None and answered != requested:
+            raise ModelIdentityError(
+                f"the hosted model server answered as {answered!r}, "
+                f"but the match asked for {requested!r}: the wrong model is answering"
+            )
         return StepResult(
             text=text,
             tool_calls=tool_calls,

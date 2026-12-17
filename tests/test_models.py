@@ -21,6 +21,7 @@ from pager_duel.models import (
     LocalOpenAIAdapter,
     ModelAdapter,
     ModelCallError,
+    ModelIdentityError,
     ModelSpec,
     ToolSpec,
     Usage,
@@ -210,11 +211,27 @@ def test_empty_tool_list_is_omitted_from_the_request(fake_server: str) -> None:
     assert "tools" not in REQUESTS[0]["body"]
 
 
-def test_result_holds_the_model_name_the_server_answered_with(fake_server: str) -> None:
-    script(200, completion(text="hi", model="some-other-model"))
+def test_an_answer_with_the_requested_model_name_is_a_normal_result(fake_server: str) -> None:
+    script(200, completion(text="hi", model=MODEL))
     adapter = LocalOpenAIAdapter(fake_server, MODEL)
     result = adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
-    assert result.model == "some-other-model"
+    assert result.model == MODEL
+
+
+def test_a_local_answer_with_a_different_model_is_an_identity_error_and_not_retried(fake_server: str) -> None:
+    """Issue #87: a local server that holds one model answers every request with it. An answer
+    naming a different model than asked is a `ModelIdentityError` — never a `ModelCallError` the
+    agent loop could take as a step failure — and it is not retried."""
+    script(200, completion(text="hello", model="qwen4-35b-20260101"))
+    adapter = LocalOpenAIAdapter(fake_server, MODEL)
+    with pytest.raises(ModelIdentityError) as raised:
+        adapter.complete([{"role": "user", "content": "hi"}], [], model=MODEL)
+    message = str(raised.value)
+    assert "qwen4-35b-20260101" in message, "the error names the model that answered"
+    assert MODEL in message, "the error names the requested model"
+    assert fake_server in message, "the error names the server"
+    assert not isinstance(raised.value, ModelCallError)
+    assert len(REQUESTS) == 1, "the identity error is not retried: exactly one request was made"
 
 
 def test_result_falls_back_to_the_requested_model_when_the_server_names_none(fake_server: str) -> None:
@@ -557,7 +574,7 @@ def test_the_stop_reason_and_answered_model_ride_the_result() -> None:
                 ],
                 usage={"input_tokens": 10, "output_tokens": 20},
                 stop_reason="refusal",
-                model="claude-opus-5-5-20260101",
+                model="claude-opus-5-5",
             ),
             {},
         )
@@ -565,12 +582,34 @@ def test_the_stop_reason_and_answered_model_ride_the_result() -> None:
     adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-opus-5-5", transport=transport)
     result = adapter.complete([{"role": "user", "content": "hi"}], [])
     assert result.stop_reason == "refusal"
-    assert result.model == "claude-opus-5-5-20260101"
+    assert result.model == "claude-opus-5-5"
     assert result.text == "I cannot help with that."
     assert [(call.id, call.name, call.arguments) for call in result.tool_calls] == [
         ("tu_1", "k8s_list", {"kind": "Deployment"})
     ]
     assert result.usage.cost_usd == pytest.approx((10 * 4.0 + 20 * 20.0) / 1e6, abs=1e-10)
+
+
+def test_a_hosted_answer_with_a_different_model_raises_after_the_spend_is_committed(
+    tmp_path: Path,
+) -> None:
+    """Issue #87: the hosted side stops the match on a wrong-model answer too — but the money
+    already left the account, so the billed cost is committed to the ledger before the raise."""
+    ledger = BudgetLedger(tmp_path / "budget.db", 400.0)
+    transport, captured = hosted_transport(
+        (200, anthropic_message(usage={"input_tokens": 100, "output_tokens": 50}, model="claude-opus-5-5"), {})
+    )
+    adapter = HostedAnthropicAdapter(HOSTED_KEY, "claude-sonnet-5-5", transport=transport, budget=ledger)
+    with pytest.raises(ModelIdentityError) as raised:
+        adapter.complete([{"role": "user", "content": "hi"}], [])
+    message = str(raised.value)
+    assert "claude-opus-5-5" in message, "the error names the model that answered"
+    assert "claude-sonnet-5-5" in message, "the error names the requested model"
+    assert not isinstance(raised.value, ModelCallError)
+    assert len(captured) == 1, "the identity error is not retried"
+    expected = (100 * 2.0 + 50 * 10.0) / 1e6
+    assert ledger.committed_usd() == pytest.approx(expected, abs=1e-12), "the spend is committed before the raise"
+    ledger.close()
 
 
 def test_an_unpriced_model_is_refused_at_construction() -> None:
