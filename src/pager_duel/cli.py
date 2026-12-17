@@ -27,7 +27,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -39,7 +39,17 @@ from mcp.server import Server
 from pager_duel import cluster, install, kubeclient, match, monitoring, snapshot
 from pager_duel.agents import AgentResult, BreakerAgent, OncallAgent, Step
 from pager_duel.checks import Check, RoundResult, load_checks, run_round
-from pager_duel.ledger import BudgetLedger, KeyRing, read_keys
+from pager_duel.ledger import (
+    ACCEPTED_BREAK_SCHEMA,
+    BudgetLedger,
+    KeyRing,
+    RunLedger,
+    RunPlan,
+    break_key,
+    match_key,
+    parse_run_plan,
+    read_keys,
+)
 from pager_duel.models import (
     KNOWN_MODELS,
     HostedAnthropicAdapter,
@@ -51,7 +61,7 @@ from pager_duel.models import (
     resolve_model,
 )
 from pager_duel.recording import append_event, read_events
-from pager_duel.referee import shares_a_failure
+from pager_duel.referee import Validation, shares_a_failure
 from pager_duel.resources import parse_resource_id
 from pager_duel.snapshot import Change, apply_diff, capture
 from pager_duel.tools import KubeClient, MonitoringReader, Side, make_server
@@ -115,6 +125,11 @@ def require_local_model(name: str) -> str:
 def _budget_ledger(cap_usd: float) -> BudgetLedger:
     """The one global spend ledger every hosted run reserves against and commits to; one file for every run."""
     return BudgetLedger(REPO_ROOT / ".runs" / "budget.db", cap_usd)
+
+
+def _run_ledger_path(run_id: str) -> Path:
+    """One run's state file: `.runs/<run-id>/state.db`, the home design section 13 names."""
+    return REPO_ROOT / ".runs" / run_id / "state.db"
 
 
 def _adapter_for(name: str, model_url: str | None, ring: KeyRing | None, budget: BudgetLedger | None) -> ModelAdapter:
@@ -459,6 +474,79 @@ def _report_result(result: match.MatchResult, cap_usd: float, committed: float |
         print(f"hosted spend committed: ${committed:.2f} of ${cap_usd:.2f} cap, ${remaining:.2f} remaining")
 
 
+@dataclasses.dataclass(slots=True)
+class _ShopEnv:
+    """What one match's play needs from the cluster the helper brought up."""
+
+    admin: KubeClient
+    agent: KubeClient
+    reader: MonitoringReader | None
+    check_runner: Callable[[str, tuple[Check, ...]], RoundResult]
+    regressions: Callable[[], list[str]]
+
+
+def _play_one[
+    Played: match.MatchResult | match.Invention,
+](
+    *,
+    name: str,
+    kubeconfig: Path,
+    shop: str,
+    plan: match.MatchPlan,
+    make_factory: Callable[[match.MatchPlan, kubeclient.KubernetesClient], match.AgentFactory],
+    play: Callable[[match.MatchPlan, match.AgentFactory, _ShopEnv], Coroutine[Any, Any, Played]],
+) -> Played:
+    """One match on one cluster: up, install the shop, hand the play its clients — the lifecycle
+    `match` and `run` share.
+
+    The caller owns the cluster's teardown (by name, best effort, as it always has) and the
+    play call's error handling; the helper stops the monitoring reader on every exit. `make_factory`
+    builds the match's agents from the plan and the admin client; `play` is the engine entry point,
+    given the shop it runs on.
+    """
+    cluster.cluster_up(name, kubeconfig)
+    if shop == "real":
+        # install_real waits for readiness itself and writes the install's data files.
+        install.install_real(kubeconfig)
+        inventory: frozenset[str] = _real_inventory()
+        checks_path = REAL_CHECKS
+        frontend = (FRONTEND_PROXY_SERVICE, FRONTEND_PROXY_PORT)
+    else:
+        cluster.install_stand_in(kubeconfig, NAMESPACE)
+        cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
+        inventory = frozenset()
+        checks_path = SHOP_CHECKS
+        frontend = (FRONTEND_SERVICE, FRONTEND_PORT)
+    cluster.create_agent_rbac(kubeconfig, NAMESPACE)
+    plan = dataclasses.replace(plan, checks_path=checks_path, inventory=inventory)
+    admin, agent = kubeclient.build_clients(
+        kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
+    )
+    plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
+    agent_factory = make_factory(plan, admin)
+    reader: MonitoringReader | None = monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if shop == "real" else None
+    try:
+        return asyncio.run(
+            play(
+                plan,
+                agent_factory,
+                _ShopEnv(
+                    admin,
+                    agent,
+                    reader,
+                    service_forward_round(kubeconfig, NAMESPACE, *frontend),
+                    _regressions(admin, reader),
+                ),
+            )
+        )
+    finally:
+        if reader is not None:
+            try:
+                reader.stop()
+            except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
+                print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     """The one command of north star section 3: create the cluster, play the match, remove the cluster."""
     free = args.break_name is None
@@ -485,68 +573,54 @@ def cmd_match(args: argparse.Namespace) -> int:
         fingerprints_seen = match.seen_fingerprints(seen_files, breaker_model)
         if seen_files:
             print(f"seeded {len(fingerprints_seen)} fingerprints from {len(seen_files)} recording(s)")
-        cluster.cluster_up(name, kubeconfig)
-        if args.shop == "real":
-            # install_real waits for readiness itself and writes the install's data files.
-            install.install_real(kubeconfig)
-            inventory = _real_inventory()
-            checks_path = REAL_CHECKS
-            frontend = (FRONTEND_PROXY_SERVICE, FRONTEND_PROXY_PORT)
-        else:
-            cluster.install_stand_in(kubeconfig, NAMESPACE)
-            cluster.wait_ready(kubeconfig, NAMESPACE, timeout_s=180)
-            inventory: frozenset[str] = frozenset()
-            checks_path = SHOP_CHECKS
-            frontend = (FRONTEND_SERVICE, FRONTEND_PORT)
-        cluster.create_agent_rbac(kubeconfig, NAMESPACE)
         plan = match.MatchPlan(
             break_name=args.break_name,
-            checks_path=checks_path,
+            checks_path=SHOP_CHECKS,  # the helper replaces it once the shop is up
             breaker_model=breaker_model,
             oncall_model=oncall_spec.name,
             base_url=f"http://127.0.0.1:{_free_port()}",
             namespace=NAMESPACE,
-            inventory=inventory,
+            inventory=frozenset(),  # the helper replaces it once the shop is up
             fingerprints_seen=fingerprints_seen,
         )
-        admin, agent = kubeclient.build_clients(
-            kubeconfig, NAMESPACE, lifetime_s=int(plan.wall_clock_s * 2 + plan.no_action_s + 600)
-        )
-        plan = dataclasses.replace(plan, known_good=tuple(capture(admin, NAMESPACE).values()))
-        agent_factory: match.AgentFactory = (
-            _free_agent_factory(plan, args.model_url, ring, ledger)
-            if free
-            else _agent_factory(plan, admin, changes, prompt_sha256, args.model_url, ring, ledger)
-        )
-        reader: MonitoringReader | None = (
-            monitoring.MonitoringReaderImpl(kubeconfig, NAMESPACE) if args.shop == "real" else None
-        )
+
+        def make_factory(played: match.MatchPlan, admin: kubeclient.KubernetesClient) -> match.AgentFactory:
+            return (
+                _free_agent_factory(played, args.model_url, ring, ledger)
+                if free
+                else _agent_factory(played, admin, changes, prompt_sha256, args.model_url, ring, ledger)
+            )
+
+        def play(
+            played: match.MatchPlan, agent_factory: match.AgentFactory, env: _ShopEnv
+        ) -> Coroutine[Any, Any, match.MatchResult]:
+            return match.play_match(
+                played,
+                agent_factory=agent_factory,
+                recorder_dir=RECORDINGS_DIR,
+                kubeconfig=kubeconfig,
+                client_factory=lambda: (env.admin, env.agent),
+                check_runner=env.check_runner,
+                regressions=env.regressions,
+                monitoring=env.reader,
+                keep_cluster=args.keep,
+                breaks_dir=BREAKS_DIR,
+            )
+
         try:
-            result = asyncio.run(
-                match.play_match(
-                    plan,
-                    agent_factory=agent_factory,
-                    recorder_dir=RECORDINGS_DIR,
-                    kubeconfig=kubeconfig,
-                    client_factory=lambda: (admin, agent),
-                    check_runner=service_forward_round(kubeconfig, NAMESPACE, *frontend),
-                    regressions=_regressions(admin, reader),
-                    monitoring=reader,
-                    keep_cluster=args.keep,
-                    breaks_dir=BREAKS_DIR,
-                )
+            result = _play_one(
+                name=name,
+                kubeconfig=kubeconfig,
+                shop=args.shop,
+                plan=plan,
+                make_factory=make_factory,
+                play=play,
             )
         except (ModelCallError, OSError, ValueError) as err:
             # Every hosted key failing surfaces here as a clean error: the run pauses with an
             # error, never skips a match silently, and no key material ever reaches this line.
             print(f"error: {err}", file=sys.stderr)
             return 1
-        finally:
-            if reader is not None:
-                try:
-                    reader.stop()
-                except Exception as err:  # noqa: BLE001 - a cleanup failure is reported plainly; it must not escape as a traceback or mask the match's outcome
-                    print(f"error: the monitoring reader did not stop cleanly: {err}", file=sys.stderr)
     except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
@@ -562,6 +636,546 @@ def cmd_match(args: argparse.Namespace) -> int:
             ledger.close()
     _report_result(result, args.cap, committed, remaining)
     return 0
+
+
+@dataclasses.dataclass(slots=True)
+class _Entry:
+    """One break of a run's grid: a free break to invent once and replay, or a script to play per on-call."""
+
+    label: str
+    """The break's ledger identity: `free-<j>` for the j-th free entry, the script's name otherwise."""
+
+    free: bool
+    breaker_model: str
+    """The assigned breaker of a free entry, or `scripted`: the script is a scripted match's breaker side."""
+
+    breaker_spec: ModelSpec | None
+    oncall_specs: list[ModelSpec]
+    changes: list[Change]
+    prompt_sha256: str = ""
+
+    def hosted_specs(self) -> list[ModelSpec]:
+        """The entry's hosted sides, each counted once: the breaker of a free entry, every on-call."""
+        sides = ([] if self.breaker_spec is None else [self.breaker_spec]) + self.oncall_specs
+        return [spec for spec in sides if spec.hosted]
+
+
+@dataclasses.dataclass(slots=True)
+class _EntryRecordings:
+    """One entry's recording paths, composed before any cluster exists (ruling R4).
+
+    The invention and the replays get their paths from the run; a scripted match's path is
+    composed the way `play_match` composes it, for the existence check — the engine names
+    its own at play time.
+    """
+
+    per_oncall: list[Path]
+    invention: Path | None = None
+
+
+def _refuse_duplicate_breaks(breaks: list[str]) -> None:
+    """A repeated break entry would share one ledger key with its twin and be silently skipped."""
+    if len(set(breaks)) != len(breaks):
+        raise ValueError(
+            "The plan file's breaks list has a duplicate entry: every entry needs its own ledger "
+            "key, and a repeat would silently skip the second match."
+        )
+
+
+def _run_entries(run_plan: RunPlan, args: argparse.Namespace) -> list[_Entry]:
+    """The run's grid, validated whole before any cluster exists.
+
+    A pipe in a break entry or a model name, an unknown model, a duplicate break entry, a
+    missing or malformed break script, a hosted side without its flag: all refused here,
+    because a run that cannot start never leaves a cluster standing. The error types are
+    deliberate: plan content is a `ValueError` naming the file's entry or key; the command's
+    own gates are a `SystemExit` naming the flag or the plan key, the same shape `cmd_match`
+    uses.
+    """
+    _refuse_duplicate_breaks(run_plan.breaks)
+    for name in [*run_plan.breaker_models, *run_plan.oncall_models]:
+        if "|" in name:
+            raise ValueError(
+                f"The plan file's model name {name!r} contains '|': ledger keys are pipe-separated, "
+                "so a model name cannot carry one."
+            )
+    breaker_specs = [resolve_model(name) for name in run_plan.breaker_models]
+    oncall_specs = [resolve_model(name) for name in run_plan.oncall_models]
+    if not breaker_specs:
+        raise ValueError("The plan file has no breaker_models: a free break needs one model to invent it.")
+    if not oncall_specs:
+        raise ValueError("The plan file has no oncall_models: no match would face an on-call.")
+    hosted = [spec for spec in [*breaker_specs, *oncall_specs] if spec.hosted]
+    if hosted and not args.hosted:
+        names = " and ".join(spec.name for spec in hosted)
+        raise SystemExit(
+            f"{names} is a hosted model: a hosted side needs the --hosted flag; the plan file's cap_usd is the cap in USD"
+        )
+    if hosted and run_plan.cap_usd <= 0:
+        raise SystemExit(f"The plan file's cap_usd must be a positive number of USD, not {run_plan.cap_usd}")
+    if any(spec.name == SECOND_LOCAL_MODEL for spec in [*breaker_specs, *oncall_specs]) and args.model_url is None:
+        raise SystemExit(f"{SECOND_LOCAL_MODEL} needs --model-url naming the owner-started model server's address")
+
+    entries: list[_Entry] = []
+    free_count = 0
+    for entry in run_plan.breaks:
+        if "|" in entry:
+            raise ValueError(
+                f"The plan file's breaks entry {entry!r} contains '|': ledger keys are pipe-separated, "
+                "so a break label cannot carry one."
+            )
+        if entry == "free":
+            breaker = breaker_specs[free_count % len(breaker_specs)]
+            entries.append(
+                _Entry(
+                    label=f"free-{free_count}",
+                    free=True,
+                    breaker_model=breaker.name,
+                    breaker_spec=breaker,
+                    oncall_specs=list(oncall_specs),
+                    changes=[],
+                )
+            )
+            free_count += 1
+            continue
+        script = BREAKS_DIR / f"{entry}.json"
+        if not script.is_file():
+            # A missing script is a named error here, never a FileNotFoundError from deep
+            # inside the play: the run validates every entry before any cluster exists.
+            raise ValueError(f"The plan file names break {entry!r}, but {script} does not exist.")
+        entries.append(
+            _Entry(
+                label=entry,
+                free=False,
+                breaker_model=SCRIPTED_BREAKER,
+                breaker_spec=None,
+                oncall_specs=list(oncall_specs),
+                changes=match.load_break(entry, BREAKS_DIR),
+                prompt_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
+            )
+        )
+    return entries
+
+
+def _run_recordings(entries: Sequence[_Entry], recordings_dir: Path, stamp: str) -> list[_EntryRecordings]:
+    """Every recording name of the run, composed from one stamp so the names cannot collide.
+
+    The invention is `<stamp>-<label>.jsonl`; each replay `<stamp>-<label>-<oncall>.jsonl`,
+    so two on-call models never share a file; a scripted match's pre-name follows the shape
+    `play_match` composes for itself.
+    """
+    per_entry: list[_EntryRecordings] = []
+    for entry in entries:
+        if entry.free:
+            per_entry.append(
+                _EntryRecordings(
+                    invention=recordings_dir / f"{stamp}-{entry.label}.jsonl",
+                    per_oncall=[
+                        recordings_dir / f"{stamp}-{entry.label}-{spec.name}.jsonl" for spec in entry.oncall_specs
+                    ],
+                )
+            )
+        else:
+            per_entry.append(
+                _EntryRecordings(
+                    per_oncall=[recordings_dir / f"{stamp}-{entry.label}.jsonl"],
+                )
+            )
+    return per_entry
+
+
+def _invention_payload(invention: match.Invention) -> dict[str, Any]:
+    """The break as a resumed run needs it to replay without inventing again (issue #42).
+
+    The diff and the event ride exactly as JSON will write them — the Changes' pairs as
+    lists — the canonical form a rebuild compares like with like.
+    """
+    return {
+        "diff": invention.diff,
+        "alert": invention.alert,
+        "validation": {
+            "passed": invention.validation.passed,
+            "rules": invention.validation.rules,
+            "repeats": invention.validation.repeats,
+        },
+        "event": invention.event,
+        "repeats": invention.repeats,
+        "recording": str(invention.recording),
+    }
+
+
+def _rebuild_invention(document: dict[str, Any]) -> match.Invention:
+    """The Invention a stored accepted-break document describes.
+
+    The document's `"break"` payload is taken as canonical: its round-tripped lists go
+    straight into the replay, the same normalisation the recordings go through.
+    """
+    validation = cast("dict[str, Any]", document["validation"])
+    return match.Invention(
+        diff=cast("list[Change]", document["diff"]),
+        alert=cast("str | None", document["alert"]),
+        validation=Validation(
+            passed=bool(validation["passed"]),
+            rules=cast("dict[str, bool]", validation["rules"]),
+            repeats=bool(validation["repeats"]),
+        ),
+        event=cast("dict[str, Any] | None", document["event"]),
+        repeats=bool(document["repeats"]),
+        recording=Path(str(document["recording"])),
+    )
+
+
+@dataclasses.dataclass(slots=True)
+class _RunContext:
+    """What a run's matches share: the plan, the two ledgers, the key ring and the cluster."""
+
+    args: argparse.Namespace
+    run_plan: RunPlan
+    run_ledger: RunLedger
+    budget: BudgetLedger | None
+    ring: KeyRing | None
+    kubeconfig: Path
+    name: str
+
+
+def _fits_reservation(ctx: _RunContext, specs: Sequence[ModelSpec]) -> bool:
+    """Whether the run's budget still holds these sides' reservation; no hosted side always fits."""
+    reservation = sum(RESERVATION_USD[spec.name] for spec in specs if spec.hosted)
+    return reservation == 0 or (ctx.budget is not None and ctx.budget.fits(reservation))
+
+
+def _match_plan(entry: _Entry, oncall_model: str, ctx: _RunContext) -> match.MatchPlan:
+    """One match's plan: the entry's break and breaker, the on-call's name, the run's seeds.
+
+    The checks path, inventory and known-good manifests ride from the lifecycle helper once
+    the shop is up. The fingerprints seed from the plan's seen files plus the run's own
+    recordings directory, read at match time because the directory grows during the run.
+    """
+    return match.MatchPlan(
+        break_name=None if entry.free else entry.label,
+        checks_path=SHOP_CHECKS,  # the helper replaces it once the shop is up
+        breaker_model=entry.breaker_model,
+        oncall_model=oncall_model,
+        base_url=f"http://127.0.0.1:{_free_port()}",
+        namespace=NAMESPACE,
+        inventory=frozenset(),  # the helper replaces it once the shop is up
+        fingerprints_seen=match.seen_fingerprints(
+            [*ctx.run_plan.seen, *sorted(ctx.run_plan.recordings_dir.glob("*.jsonl"))],
+            entry.breaker_model,
+        ),
+    )
+
+
+def _run_one_match(
+    entry: _Entry,
+    ctx: _RunContext,
+    spec: ModelSpec,
+    plan: match.MatchPlan,
+    make_factory: Callable[[match.MatchPlan, kubeclient.KubernetesClient], match.AgentFactory],
+    play: Callable[[match.MatchPlan, match.AgentFactory, _ShopEnv], Coroutine[Any, Any, match.MatchResult]],
+) -> str:
+    """One planned match on one cluster: the done skip, the reservation, the play and the mark.
+
+    Returns "next", "pause" or "stop" — what the run does after this match. A match that
+    raises is marked interrupted and stops the run; a budget stop is marked interrupted and
+    pauses it, so a resumed run replays the match from scratch.
+    """
+    key = match_key(entry.label, entry.breaker_model, spec.name)
+    if ctx.run_ledger.status(key) == "done":
+        print(f"skip {key} (done)")
+        return "next"
+    if not _fits_reservation(ctx, [spec]):
+        print("the run pauses: the next match's reservation no longer fits the cap; resume with the same plan")
+        return "pause"
+    try:
+        result = _play_one(
+            name=ctx.name,
+            kubeconfig=ctx.kubeconfig,
+            shop=ctx.run_plan.shop,
+            plan=plan,
+            make_factory=make_factory,
+            play=play,
+        )
+    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
+        # Every hosted key failing, and every cluster-lifecycle failure, surfaces here as a
+        # clean error: the match is marked interrupted, the run stops, and no key material
+        # ever reaches this line.
+        ctx.run_ledger.mark_interrupted(key)
+        print(f"error: {err}", file=sys.stderr)
+        return "stop"
+    finally:
+        _teardown(ctx.name, ctx.kubeconfig)
+    if result.stopped_by_budget:
+        ctx.run_ledger.mark_interrupted(key)
+        print("stopped by budget: the match is marked interrupted; the run pauses — resume with the same plan")
+        return "pause"
+    ctx.run_ledger.mark_done(key, str(result.recording_path))
+    return "next"
+
+
+def _get_invention(ctx: _RunContext, entry: _Entry, invention_recording: Path) -> tuple[match.Invention | None, str]:
+    """The entry's accepted break: rebuilt from the run ledger when the invention is done, else invented.
+
+    Returns the Invention with "play" when the replays should run, `None` with "next" when
+    the entry is judged over — a rejected break, or a shop that never warmed up — and
+    "pause"/"stop" when the run ends here. A done key with no payload, or one whose schema
+    the reader does not know, invents again: the gap is never trusted (issue #42).
+    """
+    key = break_key(entry.label, entry.breaker_model)
+    if ctx.run_ledger.status(key) == "done":
+        document = ctx.run_ledger.accepted_break(key)
+        stored = (
+            document.get("break") if document is not None and document.get("schema") == ACCEPTED_BREAK_SCHEMA else None
+        )
+        if isinstance(stored, dict):
+            invention = _rebuild_invention(cast("dict[str, Any]", stored))
+            if invention.validation.passed and invention.event is not None and invention.alert is not None:
+                return invention, "play"
+            print(f"the break {entry.label} did not validate; its on-call matches are not played")
+            return None, "next"
+    if entry.breaker_spec is not None and not _fits_reservation(ctx, [entry.breaker_spec]):
+        print("the run pauses: the invention's reservation no longer fits the cap; resume with the same plan")
+        return None, "pause"
+    # The invention's match event names the first on-call model; the break pages every one.
+    plan = _match_plan(entry, entry.oncall_specs[0].name, ctx)
+
+    def make_factory(played: match.MatchPlan, _admin: kubeclient.KubernetesClient) -> match.AgentFactory:
+        return _free_agent_factory(played, ctx.args.model_url, ctx.ring, ctx.budget)
+
+    def play(
+        played: match.MatchPlan, agent_factory: match.AgentFactory, env: _ShopEnv
+    ) -> Coroutine[Any, Any, match.Invention]:
+        return match.invent_break(
+            played,
+            break_label=entry.label,
+            recording=invention_recording,
+            agent_factory=agent_factory,
+            kubeconfig=ctx.kubeconfig,
+            monitoring=env.reader,
+            client_factory=lambda: (env.admin, env.agent),
+            check_runner=env.check_runner,
+        )
+
+    try:
+        invented = _play_one(
+            name=ctx.name,
+            kubeconfig=ctx.kubeconfig,
+            shop=ctx.run_plan.shop,
+            plan=plan,
+            make_factory=make_factory,
+            play=play,
+        )
+    except (ModelCallError, OSError, ValueError, RuntimeError) as err:
+        ctx.run_ledger.mark_interrupted(key)
+        print(f"error: {err}", file=sys.stderr)
+        return None, "stop"
+    finally:
+        _teardown(ctx.name, ctx.kubeconfig)
+    if invented.stopped_by_budget:
+        ctx.run_ledger.mark_interrupted(key)
+        print("stopped by budget: the invention is marked interrupted; the run pauses — resume with the same plan")
+        return None, "pause"
+    if invented.event is None:
+        # A shop that never warmed up invented nothing: no break was measured, so the entry
+        # is not judged — a resumed run retries the invention.
+        ctx.run_ledger.mark_interrupted(key)
+        print(f"the shop never warmed up for {entry.label}; the invention is marked interrupted")
+        return None, "next"
+    # The payload is saved BEFORE the done mark, so a resumed run that finds the mark always
+    # finds the break (save_accepted_break's obligation).
+    ctx.run_ledger.save_accepted_break(key, _invention_payload(invented))
+    ctx.run_ledger.mark_done(key, str(invented.recording))
+    if not invented.validation.passed:
+        # A rejected break or a repeat is sent to nobody (issue #42): the verdict is recorded,
+        # and the entry's on-call matches are not played.
+        print(f"the break {entry.label} did not validate; its on-call matches are not played")
+        return None, "next"
+    return invented, "play"
+
+
+def _run_scripted_match(entry: _Entry, ctx: _RunContext, spec: ModelSpec) -> str:
+    """One scripted match: the break script applied as the breaker side, played for one on-call model."""
+    plan = _match_plan(entry, spec.name, ctx)
+
+    def make_factory(played: match.MatchPlan, admin: kubeclient.KubernetesClient) -> match.AgentFactory:
+        return _agent_factory(
+            played, admin, entry.changes, entry.prompt_sha256, ctx.args.model_url, ctx.ring, ctx.budget
+        )
+
+    def play(
+        played: match.MatchPlan, agent_factory: match.AgentFactory, env: _ShopEnv
+    ) -> Coroutine[Any, Any, match.MatchResult]:
+        return match.play_match(
+            played,
+            agent_factory=agent_factory,
+            recorder_dir=ctx.run_plan.recordings_dir,
+            kubeconfig=ctx.kubeconfig,
+            client_factory=lambda: (env.admin, env.agent),
+            check_runner=env.check_runner,
+            regressions=env.regressions,
+            monitoring=env.reader,
+            breaks_dir=BREAKS_DIR,
+        )
+
+    return _run_one_match(entry, ctx, spec, plan, make_factory, play)
+
+
+def _run_replay_match(
+    entry: _Entry, ctx: _RunContext, spec: ModelSpec, recording: Path, invention: match.Invention
+) -> str:
+    """One replayed match: the accepted break applied to a fresh healthy shop, no breaker plays."""
+    plan = _match_plan(entry, spec.name, ctx)
+
+    def make_factory(played: match.MatchPlan, _admin: kubeclient.KubernetesClient) -> match.AgentFactory:
+        # The replay never plays a breaker; the factory's on-call side is the whole match.
+        return _free_agent_factory(played, ctx.args.model_url, ctx.ring, ctx.budget)
+
+    def play(
+        played: match.MatchPlan, agent_factory: match.AgentFactory, env: _ShopEnv
+    ) -> Coroutine[Any, Any, match.MatchResult]:
+        return match.play_replayed_match(
+            played,
+            recording=recording,
+            invention=invention,
+            agent_factory=agent_factory,
+            kubeconfig=ctx.kubeconfig,
+            regressions=env.regressions,
+            monitoring=env.reader,
+            client_factory=lambda: (env.admin, env.agent),
+            check_runner=env.check_runner,
+        )
+
+    return _run_one_match(entry, ctx, spec, plan, make_factory, play)
+
+
+def _run_entry(entry: _Entry, ctx: _RunContext, recordings: _EntryRecordings) -> str:
+    """One grid entry: a free break invented once and replayed for every on-call model, or a
+    script played once per on-call model. Returns "next", "pause" or "stop"."""
+    if not entry.free:
+        for spec in entry.oncall_specs:
+            outcome = _run_scripted_match(entry, ctx, spec)
+            if outcome != "next":
+                return outcome
+        return "next"
+
+    invention, outcome = _get_invention(ctx, entry, cast("Path", recordings.invention))
+    if outcome != "play":
+        return outcome
+    if invention is None:
+        # "play" always carries the accepted break; this is pyright's, not the run's.
+        return "next"
+    for position, spec in enumerate(entry.oncall_specs):
+        outcome = _run_replay_match(entry, ctx, spec, recordings.per_oncall[position], invention)
+        if outcome != "next":
+            return outcome
+    return "next"
+
+
+def _valid_run_id(args: argparse.Namespace, plan_path: Path) -> str:
+    """The run's ledger name: `--run-id`, or the plan file's stem so resume works without it.
+
+    A single path segment and nothing else — never a traversal out of `.runs/`. An invalid id
+    is a `ValueError` naming the id the run actually resolved to.
+    """
+    run_id = args.run_id if args.run_id is not None else plan_path.stem
+    if run_id in ("", ".", "..") or "/" in run_id or "\\" in run_id:
+        raise ValueError(f"The run id {run_id!r} must be a single path segment.")
+    return run_id
+
+
+def _existing_recording(recordings: Sequence[_EntryRecordings]) -> Path | None:
+    """The first recording name that already exists, or None: a run never merges two matches."""
+    for entry_recordings in recordings:
+        for path in [entry_recordings.invention, *entry_recordings.per_oncall]:
+            if path is not None and path.exists():
+                return path
+    return None
+
+
+def _hosted_budget(run_plan: RunPlan, entries: Sequence[_Entry]) -> tuple[BudgetLedger | None, KeyRing | None]:
+    """The run's hosted budget: the whole-run reservation against the global ledger, and the key ring.
+
+    One breaker side counts per break — the invention's — and every on-call side counts once
+    (issue #42). A cap that cannot hold the reservation is a `SystemExit` before any cluster;
+    a missing key file is a `ValueError` the run prints and exits on.
+    """
+    hosted_sides = [spec for entry in entries for spec in entry.hosted_specs()]
+    if not hosted_sides:
+        return None, None
+    reservation = sum(RESERVATION_USD[spec.name] for spec in hosted_sides)
+    budget = _budget_ledger(run_plan.cap_usd)
+    try:
+        if not budget.fits(reservation):
+            left = budget.remaining_usd()
+            raise SystemExit(
+                f"the ${run_plan.cap_usd:.2f} cap cannot hold the ${reservation:.2f} reservation: ${left:.2f} remaining"
+            )
+        # The key ring is built before cluster_up: a missing or empty key file is a clean
+        # refusal, never a wasted cluster cycle.
+        return budget, KeyRing(read_keys(), budget)
+    except SystemExit, ValueError:
+        budget.close()
+        raise
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """The resumable run: the plan's breaks against every on-call model, one cluster per match.
+
+    Everything is validated before any cluster exists; every match is marked in the run
+    ledger as it finishes, so a stopped run resumes from the same plan: done matches are
+    skipped, interrupted ones replay from scratch, and an accepted break is reused, never
+    invented again (issue #42). A budget stop pauses the run — exit 0 — and a match that
+    raises stops it — exit 1.
+    """
+    try:
+        run_plan = parse_run_plan(args.plan)
+        entries = _run_entries(run_plan, args)
+        run_id = _valid_run_id(args, args.plan)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
+    name = require_cluster_name(run_plan.cluster)
+    kubeconfig = Path(args.kubeconfig)
+
+    # Every recording name is composed and checked before any cluster exists: the one-second
+    # filename granularity must never silently merge two matches.
+    stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    recordings = _run_recordings(entries, run_plan.recordings_dir, stamp)
+    existing = _existing_recording(recordings)
+    if existing is not None:
+        print(f"error: the recording {existing} already exists; a run never merges two matches", file=sys.stderr)
+        return 1
+
+    run_ledger: RunLedger | None = None
+    budget: BudgetLedger | None = None
+    code = 0
+    committed: float | None = None
+    remaining: float | None = None
+    try:
+        run_ledger = RunLedger(_run_ledger_path(run_id))
+        budget, ring = _hosted_budget(run_plan, entries)
+        ctx = _RunContext(args, run_plan, run_ledger, budget, ring, kubeconfig, name)
+        for entry, entry_recordings in zip(entries, recordings, strict=True):
+            outcome = _run_entry(entry, ctx, entry_recordings)
+            if outcome == "pause":
+                break
+            if outcome == "stop":
+                code = 1
+                break
+    except (OSError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        code = 1
+    finally:
+        if run_ledger is not None:
+            run_ledger.close()
+        if budget is not None:
+            committed = budget.committed_usd()
+            remaining = budget.remaining_usd()
+            budget.close()
+    if code == 0 and committed is not None and remaining is not None:
+        print(f"hosted spend committed: ${committed:.2f} of ${run_plan.cap_usd:.2f} cap, ${remaining:.2f} remaining")
+    return code
 
 
 def cmd_replay_break(args: argparse.Namespace) -> int:
@@ -719,6 +1333,33 @@ def build_parser() -> argparse.ArgumentParser:
     replay_parser.add_argument("recording", type=Path, help="the match recording whose break event to replay")
     _add_shared(replay_parser)
 
+    run_parser = subcommands.add_parser(
+        "run", help="a resumable run: the plan's breaks against every on-call model, one cluster per match"
+    )
+    run_parser.add_argument("--plan", required=True, type=Path, help="the run's plan file")
+    run_parser.add_argument(
+        "--run-id",
+        dest="run_id",
+        default=None,
+        metavar="ID",
+        help="the run's ledger name; defaults to the plan file's stem, so resume works without it",
+    )
+    run_parser.add_argument(
+        "--hosted",
+        action="store_true",
+        help="turn hosted models on for this run; the plan states the cap",
+    )
+    run_parser.add_argument(
+        "--model-url",
+        dest="model_url",
+        default=None,
+        metavar="URL",
+        help="the owner-started model server's address; required by gpt-oss-120b",
+    )
+    run_parser.add_argument(
+        "--kubeconfig", default=DEFAULT_KUBECONFIG, help="the kubeconfig every command names (default: %(default)s)"
+    )
+
     probe_parser = subcommands.add_parser(
         "probe-breaker", help="run the breaker agent once against the stand-in shop; records every step, judges nothing"
     )
@@ -739,6 +1380,7 @@ _CLUSTER_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
 
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "match": cmd_match,
+    "run": cmd_run,
     "replay-break": cmd_replay_break,
     "probe-breaker": cmd_probe_breaker,
 }
