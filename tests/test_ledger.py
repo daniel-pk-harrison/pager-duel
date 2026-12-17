@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +119,27 @@ def test_a_ledger_creates_its_missing_parent_directory(tmp_path: Path) -> None:
     try:
         led.commit(2.0, model="claude-sonnet-5-5")
         assert led.committed_usd() == pytest.approx(2.0)
+    finally:
+        led.close()
+
+
+def test_the_budget_ledger_serves_the_threads_that_play_the_match(tmp_path: Path) -> None:
+    """A match plays its agents in a thread pool, and every hosted call asks the budget from that
+    thread. The ledger is opened on the main thread, so it must serve reads and writes from
+    whichever thread asks — the first hosted run died on a cross-thread connection."""
+    led = BudgetLedger(tmp_path / "budget.db", cap_usd=20.0)
+    try:
+        led.commit(1.5, model="claude-sonnet-5-5")
+        led.note_key_switch(1)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            committed = pool.submit(led.committed_usd).result()
+            at_margin = pool.submit(led.at_margin).result()
+            switches = pool.submit(led.key_switches).result()
+            fits = pool.submit(led.fits, 9.0).result()
+        assert committed == pytest.approx(1.5)
+        assert at_margin is False, "1.5 of 20 is below the 10-usd margin"
+        assert switches == [1]
+        assert fits is True
     finally:
         led.close()
 
