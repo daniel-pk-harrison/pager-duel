@@ -38,11 +38,6 @@ export function verdictOf(events: RecordingEvent[]): VerdictEvent | null {
   return events.find((event): event is VerdictEvent => event.type === "verdict") ?? null;
 }
 
-/** One side's steps, concatenated across its `steps` events in file order, each step whole. */
-export function stepsForSide(events: RecordingEvent[], side: "breaker" | "oncall"): Step[] {
-  return events.flatMap((event) => (event.type === "steps" && event.side === side ? event.steps : []));
-}
-
 /** One side's steps with the ts of the batch each arrived in, for the scrub highlight:
  * a step is selected when its batch's ts is at or before the scrubbed marker's ts. */
 export function timedStepsForSide(
