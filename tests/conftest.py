@@ -1,12 +1,10 @@
-"""Keeps every test away from the repo it runs in."""
+"""Keeps the tests away from the repo they run in.
+
+In a hook, git can set GIT_DIR, which sends every git command to the real repo, whatever its folder.
+Dropped here, before any test file loads, so that nothing in the tests can inherit it.
+"""
 
 import os
 
-import pytest
-
-
-@pytest.fixture(autouse=True)
-def forget_the_git_hook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop git's own variables: in a hook, GIT_DIR sends every git command to the real repo, whatever its folder."""
-    for name in [name for name in os.environ if name.startswith("GIT_")]:
-        monkeypatch.delenv(name)
+for name in [name for name in os.environ if name.startswith("GIT_")]:
+    del os.environ[name]

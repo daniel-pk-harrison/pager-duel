@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Add a test file here when it starts git.
 TESTS_THAT_RUN_GIT = ["tests/gates/test_hooks.py", "tests/checks/test_no_home_paths.py"]
 
 
